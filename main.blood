@@ -1,0 +1,90 @@
+namespace bleed
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let paths = default_scan_paths()
+    let cmd = "serve"
+    let port: u16 = 7337
+    let inspect_id = ""
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" || a == "help" {
+            return write_stdout(render_help_cli())
+        } else if a == "--demo" {
+            paths = ScanPaths { demo: true, ..paths }
+        } else if a == "--port" && i + 1 < args.len() {
+            let p = std.num.parse_u64(args[i + 1]) ?? 7337
+            if p > 0 && p <= 65535 { port = p.to_u16() }
+            i += 2
+            continue
+        } else if a == "--db" && i + 1 < args.len() {
+            paths = ScanPaths { opencode_db: args[i + 1].clone(), ..paths }
+            i += 2
+            continue
+        } else if a == "--claude" && i + 1 < args.len() {
+            paths = ScanPaths { claude_dir: args[i + 1].clone(), ..paths }
+            i += 2
+            continue
+        } else if a == "--codex" && i + 1 < args.len() {
+            paths = ScanPaths { codex_dir: args[i + 1].clone(), ..paths }
+            i += 2
+            continue
+        } else if a == "--brain" && i + 1 < args.len() {
+            paths = ScanPaths { antigravity_dir: args[i + 1].clone(), ..paths }
+            i += 2
+            continue
+        } else if a == "scan" || a == "leaks" || a == "fix" || a == "json" || a == "serve" {
+            cmd = a.clone()
+        } else if a == "inspect" {
+            cmd = "inspect"
+            if i + 1 < args.len() {
+                inspect_id = args[i + 1].clone()
+                i += 2
+                continue
+            }
+        }
+        i += 1
+    }
+
+    if cmd == "scan" {
+        let rep = scan_all(paths)
+        return write_stdout(render_overview_cli(rep))
+    }
+    if cmd == "leaks" {
+        let rep = scan_all(paths)
+        return write_stdout(render_leaks_cli(rep))
+    }
+    if cmd == "fix" {
+        let rep = scan_all(paths)
+        return write_stdout(render_fix_markdown(rep))
+    }
+    if cmd == "json" {
+        let rep = scan_all(paths)
+        return write_stdout("${std.json.encode(rep)}\n")
+    }
+    if cmd == "inspect" {
+        if inspect_id.is_empty() {
+            std.sys.Stdio.eprintln("usage: bleed inspect <session-id-prefix>")
+            return 2u8
+        }
+        if load_session_detail(paths, inspect_id) is .Some(detail) {
+            return write_stdout(render_session_detail_cli(detail))
+        }
+        std.sys.Stdio.eprintln("bleed: no session matching '${inspect_id}'")
+        return 1u8
+    }
+
+    run_server(paths, port)
+}

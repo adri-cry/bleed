@@ -1,0 +1,1366 @@
+namespace bleed
+
+pub struct ScanPaths {
+    pub opencode_db: str
+    pub antigravity_dir: str
+    pub claude_dir: str = ""
+    pub codex_dir: str = ""
+    pub demo: bool = false
+}
+
+priv fn first_existing_path(candidates: Vec<str>) -> str needs { std.sys.Fs } {
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if !p.is_empty() && (std.sys.Fs.exists(p) ?? false) {
+            return p.clone()
+        }
+    }
+    if candidates.len() > 0 { candidates[0].clone() } else { "" }
+}
+
+pub fn default_scan_paths() -> ScanPaths needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return ScanPaths { opencode_db: "", antigravity_dir: "", claude_dir: "", codex_dir: "", demo: false }
+    }
+
+    let xdg_data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let oc_candidates: Vec<str> = []
+    if !xdg_data.is_empty() {
+        oc_candidates.push(std.path.join(xdg_data, "opencode/opencode.db"))
+    }
+    oc_candidates.push(std.path.join(home, ".local/share/opencode/opencode.db"))
+    oc_candidates.push(std.path.join(home, "Library/Application Support/opencode/opencode.db"))
+
+    let claude_candidates: Vec<str> = [
+        std.path.join(home, ".claude/projects"),
+        std.path.join(home, ".config/claude/projects"),
+    ]
+
+    ScanPaths {
+        opencode_db: first_existing_path(oc_candidates)
+        antigravity_dir: std.path.join(home, ".gemini/antigravity-cli/brain")
+        claude_dir: first_existing_path(claude_candidates)
+        codex_dir: std.path.join(home, ".codex/sessions")
+        demo: false
+    }
+}
+
+// Parse either a JSON number or a stringified integer ("11610") from an object field.
+priv fn cursor_u64_flex(cur: std.json.Cursor, key: str) -> u64 {
+    let opt = cur.opt_field(key) ?? .None
+    let .Some(fc) = opt else { return 0 }
+    let n = fc.as_u64() ?? 0
+    if n > 0 { return n }
+    let s = fc.as_str() ?? ""
+    if s.is_empty() { return 0 }
+    std.num.parse_u64(s.trim()) ?? 0
+}
+
+priv fn cursor_i64_flex(cur: std.json.Cursor, key: str) -> i64 {
+    let opt = cur.opt_field(key) ?? .None
+    let .Some(fc) = opt else { return 0 }
+    let n = fc.as_i64() ?? 0
+    if n != 0 { return n }
+    let s = fc.as_str() ?? ""
+    if s.is_empty() { return 0 }
+    std.num.parse_i64(s.trim()) ?? 0
+}
+
+priv fn cursor_str_field(cur: std.json.Cursor, key: str) -> str {
+    let opt = cur.opt_str(key) ?? .None
+    opt ?? ""
+}
+
+priv fn extract_opencode_model_id(raw: str) -> str {
+    if raw.is_empty() { return "unknown" }
+    let buf = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let id = cursor_str_field(cur, "id")
+    if !id.is_empty() { return id }
+    raw.clone()
+}
+
+priv fn project_label(dir: str) -> str {
+    if dir.is_empty() { return "unknown" }
+    let trimmed = if dir.ends_with("/") && dir.len() > 1 {
+        let cut = dir.floor_char_boundary(dir.len() - 1)
+        let v: view str = dir[0..cut]
+        v.to_owned()
+    } else {
+        dir.clone()
+    }
+    let parts = trimmed.split("/")
+    if parts.len() == 0 { return trimmed }
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { trimmed } else { last }
+}
+
+priv fn strip_jsonl_ext(name: str) -> str {
+    if name.ends_with(".jsonl") && name.len() > 6 {
+        let cut = name.floor_char_boundary(name.len() - 6)
+        let v: view str = name[0..cut]
+        return v.to_owned()
+    }
+    name.clone()
+}
+
+priv struct ToolAgg {
+    name: str
+    source: str
+    calls: u64 = 0
+    errors: u64 = 0
+    total_bytes: u64 = 0
+    max_bytes: u64 = 0
+}
+
+@derive(Copy)
+priv struct SessionToolAgg {
+    calls: u64 = 0
+    errors: u64 = 0
+    bytes: u64 = 0
+}
+
+@derive(Copy)
+priv struct SessionTurnAgg {
+    turns: u64 = 0
+    max_turn_input: u64 = 0
+}
+
+priv fn record_tool_agg(mut tools: Map<str, ToolAgg>, source: str, name: str, is_err: bool, byte_len: u64) {
+    let key = "${source}:${name}"
+    if tools.get_view(key) is .Some(existing) {
+        let updated = ToolAgg {
+            name: existing.name.clone()
+            source: existing.source.clone()
+            calls: existing.calls + 1
+            errors: if is_err { existing.errors + 1 } else { existing.errors }
+            total_bytes: sat_add(existing.total_bytes, byte_len)
+            max_bytes: if byte_len > existing.max_bytes { byte_len } else { existing.max_bytes }
+        }
+        tools.insert(key, move updated)
+    } else {
+        tools.insert(key, ToolAgg {
+            name: name.clone()
+            source: source.clone()
+            calls: 1
+            errors: if is_err { 1 } else { 0 }
+            total_bytes: byte_len
+            max_bytes: byte_len
+        })
+    }
+}
+
+priv fn add_tool_bytes_only(mut tools: Map<str, ToolAgg>, source: str, name: str, byte_len: u64) {
+    let key = "${source}:${name}"
+    if tools.get_view(key) is .Some(ex) {
+        tools.insert(key, ToolAgg {
+            name: ex.name.clone()
+            source: ex.source.clone()
+            calls: ex.calls
+            errors: ex.errors
+            total_bytes: sat_add(ex.total_bytes, byte_len)
+            max_bytes: if byte_len > ex.max_bytes { byte_len } else { ex.max_bytes }
+        })
+    }
+}
+
+priv fn parse_opencode_assistant_msg(data: str, seq: i64, turn_idx: u64) -> Option<TurnTrace> {
+    if data.is_empty() { return .None }
+    let buf = std.bytes.of_str(data)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let tok_opt = cur.opt_field("tokens") ?? .None
+    let .Some(tok) = tok_opt else { return .None }
+
+    let inp = cursor_u64_flex(tok, "input")
+    let outp = cursor_u64_flex(tok, "output")
+    let reas = cursor_u64_flex(tok, "reasoning")
+    let cr: u64 = 0
+    let cw: u64 = 0
+    let cache_opt = tok.opt_field("cache") ?? .None
+    if cache_opt is .Some(cc) {
+        cr = cursor_u64_flex(cc, "read")
+        cw = cursor_u64_flex(cc, "write")
+    }
+
+    let model = "unknown"
+    let mod_opt = cur.opt_field("model") ?? .None
+    if mod_opt is .Some(mc) {
+        let mid = cursor_str_field(mc, "id")
+        if !mid.is_empty() { model = mid }
+    }
+
+    let ttft_ms: u64 = 0
+    let dur_ms: u64 = 0
+    let time_opt = cur.opt_field("time") ?? .None
+    if time_opt is .Some(tc) {
+        let created = cursor_i64_flex(tc, "created")
+        let first_tok = cursor_i64_flex(tc, "firstToken")
+        let completed = cursor_i64_flex(tc, "completed")
+        if first_tok > created && created > 0 {
+            ttft_ms = (first_tok - created).to_u64()
+        }
+        if completed > created && created > 0 {
+            dur_ms = (completed - created).to_u64()
+        }
+    }
+
+    let ctx = sat_add(sat_add(inp, cr), cw)
+    let hit = calc_cache_hit_pct(inp, cr, cw)
+    let gen_tokens = sat_add(outp, reas)
+    let tps = if dur_ms > 0 { sat_mul(gen_tokens, 1000) / dur_ms } else { 0 }
+    let is_spike = inp >= 20_000 || (ctx >= 40_000 && hit < 40)
+    let reason = if inp >= 20_000 {
+        "uncached spike +${fmt_tokens(inp)}"
+    } else if ctx >= 40_000 && hit < 40 {
+        "cache miss (${hit}%)"
+    } else {
+        ""
+    }
+
+    .Some(TurnTrace {
+        turn_idx
+        seq
+        model
+        input_tokens: inp
+        cache_read: cr
+        cache_write: cw
+        output_tokens: outp
+        reasoning_tokens: reas
+        context_size: ctx
+        cache_hit_pct: hit
+        ttft_ms
+        duration_ms: dur_ms
+        tok_per_sec: tps
+        tool_summary: ""
+        is_spike
+        spike_reason: reason
+    })
+}
+
+priv fn parse_opencode_tool_part(data: str) -> (str, bool) {
+    let buf = std.bytes.of_str(data)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let name = cursor_str_field(cur, "name")
+    let tool_name = if name.is_empty() { "unknown" } else { name }
+    let is_err = false
+    let st_opt = cur.opt_field("state") ?? .None
+    if st_opt is .Some(sc) {
+        let status = cursor_str_field(sc, "status")
+        if status == "error" { is_err = true }
+    }
+    (tool_name, is_err)
+}
+
+priv fn ingest_opencode(
+    db_path: str,
+    mut sessions: Vec<SessionSummary>,
+    mut tools: Map<str, ToolAgg>,
+) -> u64 needs { std.sys.Fs } {
+    if db_path.is_empty() || !(std.sys.Fs.exists(db_path) ?? false) { return 0 }
+    let file_bytes = try {
+        let st = std.sys.Fs.stat(db_path)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0
+    }
+
+    let ok_res = try {
+        let db = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let turn_map: Map<str, SessionTurnAgg> = Map.new()
+        let msg_rows = db.query("SELECT session_id, data FROM session_message WHERE type = 'assistant'")?
+        for i in 0..msg_rows.len() {
+            let sid = if msg_rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+            let data = if msg_rows.cell(i, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+            if sid.is_empty() || data.is_empty() { continue }
+            let dbuf = std.bytes.of_str(data)
+            let cur = std.json.Cursor.new(dbuf.view_of())
+            let inp: u64 = 0
+            let tok_opt = cur.opt_field("tokens") ?? .None
+            if tok_opt is .Some(tok) {
+                inp = cursor_u64_flex(tok, "input")
+            }
+            if turn_map.get_view(sid) is .Some(prev) {
+                let next_max = if inp > prev.max_turn_input { inp } else { prev.max_turn_input }
+                turn_map.insert(sid, SessionTurnAgg { turns: prev.turns + 1, max_turn_input: next_max })
+            } else {
+                turn_map.insert(sid, SessionTurnAgg { turns: 1, max_turn_input: inp })
+            }
+        }
+
+        let sess_tool_map: Map<str, SessionToolAgg> = Map.new()
+        let part_rows = db.query("SELECT session_id, data FROM session_part WHERE type = 'tool'")?
+        for i in 0..part_rows.len() {
+            let sid = if part_rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+            let data = if part_rows.cell(i, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+            if data.is_empty() { continue }
+            let blen = data.len()
+            let (tname, is_err) = parse_opencode_tool_part(data)
+            record_tool_agg(mut tools, "opencode", tname, is_err, blen)
+            if !sid.is_empty() {
+                if sess_tool_map.get_view(sid) is .Some(prev) {
+                    sess_tool_map.insert(sid, SessionToolAgg {
+                        calls: prev.calls + 1
+                        errors: if is_err { prev.errors + 1 } else { prev.errors }
+                        bytes: sat_add(prev.bytes, blen)
+                    })
+                } else {
+                    sess_tool_map.insert(sid, SessionToolAgg {
+                        calls: 1
+                        errors: if is_err { 1 } else { 0 }
+                        bytes: blen
+                    })
+                }
+            }
+        }
+
+        let srows = db.query("SELECT id, title, directory, model, COALESCE(tokens_input,0), COALESCE(tokens_output,0), COALESCE(tokens_reasoning,0), COALESCE(tokens_cache_read,0), COALESCE(tokens_cache_write,0), COALESCE(time_updated,0) FROM session_v2")?
+        for i in 0..srows.len() {
+            let id = if srows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+            if id.is_empty() { continue }
+            let raw_title = if srows.cell(i, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+            let dir = if srows.cell(i, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
+            let raw_model = if srows.cell(i, 3) is .Some(v) { v.as_str() ?? "" } else { "" }
+            let inp_i = if srows.cell(i, 4) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let out_i = if srows.cell(i, 5) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let rea_i = if srows.cell(i, 6) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let cr_i = if srows.cell(i, 7) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let cw_i = if srows.cell(i, 8) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let upd_ms = if srows.cell(i, 9) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+
+            let inp = if inp_i > 0 { inp_i.to_u64() } else { 0 }
+            let outp = if out_i > 0 { out_i.to_u64() } else { 0 }
+            let reas = if rea_i > 0 { rea_i.to_u64() } else { 0 }
+            let cr = if cr_i > 0 { cr_i.to_u64() } else { 0 }
+            let cw = if cw_i > 0 { cw_i.to_u64() } else { 0 }
+
+            let model = extract_opencode_model_id(raw_model)
+            let total = calc_total_tokens(inp, cr, cw, outp, reas)
+            let hit = calc_cache_hit_pct(inp, cr, cw)
+            let cost_u = estimate_cost_micros(model, inp, cr, cw, outp, reas)
+            let saved_u = estimate_cache_savings_micros(model, cr)
+
+            let turns: u64 = 0
+            let max_in: u64 = 0
+            if turn_map.get_view(id) is .Some(ta) {
+                turns = ta.turns
+                max_in = ta.max_turn_input
+            }
+
+            let tcalls: u64 = 0
+            let terrs: u64 = 0
+            let tbytes: u64 = 0
+            if sess_tool_map.get_view(id) is .Some(st) {
+                tcalls = st.calls
+                terrs = st.errors
+                tbytes = st.bytes
+            }
+
+            let summary = SessionSummary {
+                id
+                source: "opencode"
+                title: sanitize_title(raw_title, 72)
+                project: project_label(dir)
+                model
+                turns
+                input_tokens: inp
+                cache_read: cr
+                cache_write: cw
+                output_tokens: outp
+                reasoning_tokens: reas
+                total_tokens: total
+                cache_hit_pct: hit
+                est_cost_micros: cost_u
+                saved_by_cache_micros: saved_u
+                tool_calls: tcalls
+                tool_errors: terrs
+                tool_bytes: tbytes
+                max_turn_input: max_in
+                updated_ms: upd_ms
+            }
+            let (bscore, bflags) = score_session_bleed(summary)
+            let scored = SessionSummary { bleed_score: bscore, bleed_flags: bflags, ..summary }
+            sessions.push(move scored)
+        }
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    if ok_res { file_bytes } else { 0 }
+}
+
+priv fn extract_antigravity_tool_names(cur: std.json.Cursor) -> Vec<str> {
+    let names: Vec<str> = []
+    let tc_opt = cur.opt_field("tool_calls") ?? .None
+    let .Some(tc_val) = tc_opt else { return names }
+    let arr = tc_val
+    while (arr.next_elem() ?? .None) is .Some(elem) {
+        let name = cursor_str_field(elem, "name")
+        if !name.is_empty() {
+            names.push(move name)
+        }
+    }
+    names
+}
+
+priv fn extract_user_request_title(content: str) -> str {
+    let tag_open = "<USER_REQUEST>"
+    let tag_close = "</USER_REQUEST>"
+    let a = content.find(tag_open) ?? content.len()
+    if a < content.len() {
+        let start = a + tag_open.len()
+        let b = content.find_from(tag_close, start) ?? content.len()
+        let end_pos = if b > start { b } else { content.len() }
+        let slice: view str = content[start..end_pos]
+        return sanitize_title(slice.to_owned(), 72)
+    }
+    sanitize_title(content, 72)
+}
+
+pub fn parse_antigravity_transcript(
+    session_id: str,
+    raw_bytes: [u8],
+    mut tools: Map<str, ToolAgg>,
+    collect_turns: bool,
+) -> (Option<SessionSummary>, Vec<TurnTrace>) {
+    let turns_out: Vec<TurnTrace> = []
+    let title = ""
+    let last_model = "unknown"
+    let turns: u64 = 0
+    let sum_in: u64 = 0
+    let sum_cr: u64 = 0
+    let sum_out: u64 = 0
+    let max_in: u64 = 0
+    let tcalls: u64 = 0
+    let tbytes: u64 = 0
+    let last_tools: Vec<str> = []
+
+    let n = raw_bytes.len()
+    let line_start: u64 = 0
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && raw_bytes[line_end] != '\n' {
+            line_end += 1
+        }
+        let slice = raw_bytes[line_start..line_end]
+        line_start = if line_end < n { line_end + 1 } else { n }
+        if slice.len() < 2 { continue }
+
+        let cur = std.json.Cursor.new(slice)
+        let kind = cursor_str_field(cur, "type")
+        if kind == "USER_INPUT" && title.is_empty() {
+            let content = cursor_str_field(cur, "content")
+            if !content.is_empty() {
+                title = extract_user_request_title(content)
+            }
+        } else if kind == "PLANNER_RESPONSE" {
+            let model = cursor_str_field(cur, "model")
+            if !model.is_empty() { last_model = model.clone() }
+            let inp = cursor_u64_flex(cur, "input_tokens")
+            let cr = cursor_u64_flex(cur, "cache_read_tokens")
+            let outp = cursor_u64_flex(cur, "output_tokens")
+            let seq = cursor_i64_flex(cur, "step_index")
+            let tnames = extract_antigravity_tool_names(cur)
+
+            turns += 1
+            sum_in = sat_add(sum_in, inp)
+            sum_cr = sat_add(sum_cr, cr)
+            sum_out = sat_add(sum_out, outp)
+            if inp > max_in { max_in = inp }
+
+            let summary_tools = ""
+            if tnames.len() > 0 {
+                tcalls += tnames.len()
+                summary_tools = std.text.join(tnames, ", ")
+                for ti in 0..tnames.len() {
+                    record_tool_agg(mut tools, "antigravity", tnames[ti], false, 0)
+                }
+            }
+            last_tools = move tnames
+
+            if collect_turns {
+                let ctx = sat_add(inp, cr)
+                let hit = calc_cache_hit_pct(inp, cr, 0)
+                let is_spike = inp >= 20_000 || (ctx >= 40_000 && hit < 40)
+                let reason = if inp >= 20_000 {
+                    "uncached spike +${fmt_tokens(inp)}"
+                } else if ctx >= 40_000 && hit < 40 {
+                    "cache miss (${hit}%)"
+                } else {
+                    ""
+                }
+                turns_out.push(TurnTrace {
+                    turn_idx: turns
+                    seq
+                    model: if model.is_empty() { last_model.clone() } else { model }
+                    input_tokens: inp
+                    cache_read: cr
+                    cache_write: 0
+                    output_tokens: outp
+                    reasoning_tokens: 0
+                    context_size: ctx
+                    cache_hit_pct: hit
+                    ttft_ms: 0
+                    duration_ms: 0
+                    tok_per_sec: 0
+                    tool_summary: summary_tools
+                    is_spike
+                    spike_reason: reason
+                })
+            }
+        } else if kind == "GENERIC" {
+            let blen = slice.len()
+            tbytes = sat_add(tbytes, blen)
+            if last_tools.len() > 0 {
+                let share = blen / last_tools.len()
+                for ti in 0..last_tools.len() {
+                    add_tool_bytes_only(mut tools, "antigravity", last_tools[ti], share)
+                }
+            }
+        }
+    }
+
+    if turns == 0 {
+        return (.None, turns_out)
+    }
+
+    let final_title = if title.is_empty() { "session ${short_id(session_id, 12)}" } else { title }
+    let total = calc_total_tokens(sum_in, sum_cr, 0, sum_out, 0)
+    let hit = calc_cache_hit_pct(sum_in, sum_cr, 0)
+    let cost_u = estimate_cost_micros(last_model, sum_in, sum_cr, 0, sum_out, 0)
+    let saved_u = estimate_cache_savings_micros(last_model, sum_cr)
+
+    let summary = SessionSummary {
+        id: session_id.clone()
+        source: "antigravity"
+        title: final_title
+        project: "antigravity"
+        model: last_model
+        turns
+        input_tokens: sum_in
+        cache_read: sum_cr
+        cache_write: 0
+        output_tokens: sum_out
+        reasoning_tokens: 0
+        total_tokens: total
+        cache_hit_pct: hit
+        est_cost_micros: cost_u
+        saved_by_cache_micros: saved_u
+        tool_calls: tcalls
+        tool_errors: 0
+        tool_bytes: tbytes
+        max_turn_input: max_in
+        updated_ms: 0
+    }
+    let (bscore, bflags) = score_session_bleed(summary)
+    let scored = SessionSummary { bleed_score: bscore, bleed_flags: bflags, ..summary }
+    (.Some(move scored), turns_out)
+}
+
+// Parse a Claude Code session JSONL (`~/.claude/projects/<project>/<uuid>.jsonl`).
+pub fn parse_claude_transcript(
+    session_id: str,
+    project_name: str,
+    raw_bytes: [u8],
+    mut tools: Map<str, ToolAgg>,
+    collect_turns: bool,
+) -> (Option<SessionSummary>, Vec<TurnTrace>) {
+    let turns_out: Vec<TurnTrace> = []
+    let title = ""
+    let last_model = "claude"
+    let turns: u64 = 0
+    let sum_in: u64 = 0
+    let sum_cr: u64 = 0
+    let sum_cw: u64 = 0
+    let sum_out: u64 = 0
+    let max_in: u64 = 0
+    let tcalls: u64 = 0
+    let tbytes: u64 = 0
+    let seen_ids: Set<str> = Set.new()
+    let last_tools: Vec<str> = []
+
+    let n = raw_bytes.len()
+    let line_start: u64 = 0
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && raw_bytes[line_end] != '\n' {
+            line_end += 1
+        }
+        let slice = raw_bytes[line_start..line_end]
+        line_start = if line_end < n { line_end + 1 } else { n }
+        if slice.len() < 2 { continue }
+
+        let cur = std.json.Cursor.new(slice)
+        let kind = cursor_str_field(cur, "type")
+        let msg_opt = cur.opt_field("message") ?? .None
+        let .Some(msg) = msg_opt else { continue }
+
+        if kind == "user" {
+            let content_opt = msg.opt_field("content") ?? .None
+            if content_opt is .Some(cc) {
+                let s = cc.as_str() ?? ""
+                if !s.is_empty() && title.is_empty() {
+                    title = sanitize_title(s, 72)
+                } else {
+                    // Tool result array injected back into context.
+                    let arr = cc
+                    let tr_count: u64 = 0
+                    while (arr.next_elem() ?? .None) is .Some(elem) {
+                        if cursor_str_field(elem, "type") == "tool_result" {
+                            tr_count += 1
+                        }
+                    }
+                    if tr_count > 0 {
+                        let blen = slice.len()
+                        tbytes = sat_add(tbytes, blen)
+                        if last_tools.len() > 0 {
+                            let share = blen / last_tools.len()
+                            for ti in 0..last_tools.len() {
+                                add_tool_bytes_only(mut tools, "claude", last_tools[ti], share)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if kind == "assistant" {
+            let mid = cursor_str_field(msg, "id")
+            if !mid.is_empty() && seen_ids.contains(mid) { continue }
+            let usage_opt = msg.opt_field("usage") ?? .None
+            let .Some(u) = usage_opt else { continue }
+            if !mid.is_empty() { let _ = seen_ids.insert(mid) }
+
+            let model = cursor_str_field(msg, "model")
+            if !model.is_empty() { last_model = model.clone() }
+            let inp = cursor_u64_flex(u, "input_tokens")
+            let cr = cursor_u64_flex(u, "cache_read_input_tokens")
+            let cw = cursor_u64_flex(u, "cache_creation_input_tokens")
+            let outp = cursor_u64_flex(u, "output_tokens")
+
+            let tnames: Vec<str> = []
+            let content_opt = msg.opt_field("content") ?? .None
+            if content_opt is .Some(cc) {
+                let arr = cc
+                while (arr.next_elem() ?? .None) is .Some(elem) {
+                    if cursor_str_field(elem, "type") == "tool_use" {
+                        let tn = cursor_str_field(elem, "name")
+                        if !tn.is_empty() { tnames.push(move tn) }
+                    }
+                }
+            }
+
+            turns += 1
+            sum_in = sat_add(sum_in, inp)
+            sum_cr = sat_add(sum_cr, cr)
+            sum_cw = sat_add(sum_cw, cw)
+            sum_out = sat_add(sum_out, outp)
+            if inp > max_in { max_in = inp }
+
+            let summary_tools = ""
+            if tnames.len() > 0 {
+                tcalls += tnames.len()
+                summary_tools = std.text.join(tnames, ", ")
+                for ti in 0..tnames.len() {
+                    record_tool_agg(mut tools, "claude", tnames[ti], false, 0)
+                }
+            }
+            last_tools = move tnames
+
+            if collect_turns {
+                let ctx = sat_add(sat_add(inp, cr), cw)
+                let hit = calc_cache_hit_pct(inp, cr, cw)
+                let is_spike = inp >= 20_000 || (ctx >= 40_000 && hit < 40)
+                let reason = if inp >= 20_000 {
+                    "uncached spike +${fmt_tokens(inp)}"
+                } else if ctx >= 40_000 && hit < 40 {
+                    "cache miss (${hit}%)"
+                } else {
+                    ""
+                }
+                turns_out.push(TurnTrace {
+                    turn_idx: turns
+                    seq: turns.to_i64()
+                    model: last_model.clone()
+                    input_tokens: inp
+                    cache_read: cr
+                    cache_write: cw
+                    output_tokens: outp
+                    reasoning_tokens: 0
+                    context_size: ctx
+                    cache_hit_pct: hit
+                    ttft_ms: 0
+                    duration_ms: 0
+                    tok_per_sec: 0
+                    tool_summary: summary_tools
+                    is_spike
+                    spike_reason: reason
+                })
+            }
+        }
+    }
+
+    if turns == 0 { return (.None, turns_out) }
+    let final_title = if title.is_empty() { "claude ${short_id(session_id, 10)}" } else { title }
+    let total = calc_total_tokens(sum_in, sum_cr, sum_cw, sum_out, 0)
+    let hit = calc_cache_hit_pct(sum_in, sum_cr, sum_cw)
+    let summary = SessionSummary {
+        id: session_id.clone()
+        source: "claude"
+        title: final_title
+        project: project_name.clone()
+        model: last_model.clone()
+        turns
+        input_tokens: sum_in
+        cache_read: sum_cr
+        cache_write: sum_cw
+        output_tokens: sum_out
+        reasoning_tokens: 0
+        total_tokens: total
+        cache_hit_pct: hit
+        est_cost_micros: estimate_cost_micros(last_model, sum_in, sum_cr, sum_cw, sum_out, 0)
+        saved_by_cache_micros: estimate_cache_savings_micros(last_model, sum_cr)
+        tool_calls: tcalls
+        tool_errors: 0
+        tool_bytes: tbytes
+        max_turn_input: max_in
+        updated_ms: 0
+    }
+    let (bscore, bflags) = score_session_bleed(summary)
+    let scored = SessionSummary { bleed_score: bscore, bleed_flags: bflags, ..summary }
+    (.Some(move scored), turns_out)
+}
+
+// Parse an OpenAI Codex CLI rollout JSONL (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
+// Note: Codex `input_tokens` includes `cached_input_tokens`, and `output_tokens` includes `reasoning_output_tokens`.
+pub fn parse_codex_transcript(
+    session_id: str,
+    raw_bytes: [u8],
+    mut tools: Map<str, ToolAgg>,
+    collect_turns: bool,
+) -> (Option<SessionSummary>, Vec<TurnTrace>) {
+    let turns_out: Vec<TurnTrace> = []
+    let title = ""
+    let proj = "codex"
+    let last_model = "gpt-5-codex"
+    let turns: u64 = 0
+    let sum_in: u64 = 0
+    let sum_cr: u64 = 0
+    let sum_out: u64 = 0
+    let sum_reas: u64 = 0
+    let max_in: u64 = 0
+    let tcalls: u64 = 0
+    let tbytes: u64 = 0
+    let last_tool = ""
+
+    let n = raw_bytes.len()
+    let line_start: u64 = 0
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && raw_bytes[line_end] != '\n' {
+            line_end += 1
+        }
+        let slice = raw_bytes[line_start..line_end]
+        line_start = if line_end < n { line_end + 1 } else { n }
+        if slice.len() < 2 { continue }
+
+        let cur = std.json.Cursor.new(slice)
+        let kind = cursor_str_field(cur, "type")
+        let pay_opt = cur.opt_field("payload") ?? .None
+        let .Some(pay) = pay_opt else { continue }
+
+        if kind == "session_meta" || kind == "turn_context" {
+            let cwd = cursor_str_field(pay, "cwd")
+            if !cwd.is_empty() { proj = project_label(cwd) }
+            let m = cursor_str_field(pay, "model")
+            if !m.is_empty() { last_model = m }
+        } else if kind == "response_item" {
+            let ptype = cursor_str_field(pay, "type")
+            if ptype == "message" && title.is_empty() && cursor_str_field(pay, "role") == "user" {
+                let c_opt = pay.opt_field("content") ?? .None
+                if c_opt is .Some(cc) {
+                    let arr = cc
+                    while (arr.next_elem() ?? .None) is .Some(elem) {
+                        let txt = cursor_str_field(elem, "text")
+                        if !txt.is_empty() && title.is_empty() {
+                            title = sanitize_title(txt, 72)
+                        }
+                    }
+                }
+            } else if ptype == "function_call" {
+                let tname = cursor_str_field(pay, "name")
+                if !tname.is_empty() {
+                    tcalls += 1
+                    record_tool_agg(mut tools, "codex", tname, false, 0)
+                    last_tool = move tname
+                }
+            } else if ptype == "function_call_output" {
+                let blen = slice.len()
+                tbytes = sat_add(tbytes, blen)
+                if !last_tool.is_empty() {
+                    add_tool_bytes_only(mut tools, "codex", last_tool, blen)
+                }
+            }
+        } else if kind == "event_msg" {
+            let ptype = cursor_str_field(pay, "type")
+            if ptype == "user_message" && title.is_empty() {
+                let txt = cursor_str_field(pay, "message")
+                if !txt.is_empty() { title = sanitize_title(txt, 72) }
+            } else if ptype == "token_count" {
+                // Support both `payload.info.last_token_usage` and `payload.last_token_usage`.
+                let info_opt = pay.opt_field("info") ?? .None
+                let usage_opt = if info_opt is .Some(inf) {
+                    inf.opt_field("last_token_usage") ?? .None
+                } else {
+                    pay.opt_field("last_token_usage") ?? .None
+                }
+                let .Some(u) = usage_opt else { continue }
+
+                let raw_in = cursor_u64_flex(u, "input_tokens")
+                let cr = cursor_u64_flex(u, "cached_input_tokens")
+                let uncached = if raw_in > cr { raw_in - cr } else { 0 }
+                let raw_out = cursor_u64_flex(u, "output_tokens")
+                let reas = cursor_u64_flex(u, "reasoning_output_tokens")
+                let vis_out = if raw_out > reas { raw_out - reas } else { 0 }
+
+                turns += 1
+                sum_in = sat_add(sum_in, uncached)
+                sum_cr = sat_add(sum_cr, cr)
+                sum_out = sat_add(sum_out, vis_out)
+                sum_reas = sat_add(sum_reas, reas)
+                if uncached > max_in { max_in = uncached }
+
+                if collect_turns {
+                    let ctx = sat_add(uncached, cr)
+                    let hit = calc_cache_hit_pct(uncached, cr, 0)
+                    let is_spike = uncached >= 20_000 || (ctx >= 40_000 && hit < 40)
+                    let reason = if uncached >= 20_000 {
+                        "uncached spike +${fmt_tokens(uncached)}"
+                    } else if ctx >= 40_000 && hit < 40 {
+                        "cache miss (${hit}%)"
+                    } else {
+                        ""
+                    }
+                    turns_out.push(TurnTrace {
+                        turn_idx: turns
+                        seq: turns.to_i64()
+                        model: last_model.clone()
+                        input_tokens: uncached
+                        cache_read: cr
+                        cache_write: 0
+                        output_tokens: vis_out
+                        reasoning_tokens: reas
+                        context_size: ctx
+                        cache_hit_pct: hit
+                        ttft_ms: 0
+                        duration_ms: 0
+                        tok_per_sec: 0
+                        tool_summary: last_tool.clone()
+                        is_spike
+                        spike_reason: reason
+                    })
+                }
+            }
+        }
+    }
+
+    if turns == 0 { return (.None, turns_out) }
+    let final_title = if title.is_empty() { "codex ${short_id(session_id, 10)}" } else { title }
+    let total = calc_total_tokens(sum_in, sum_cr, 0, sum_out, sum_reas)
+    let hit = calc_cache_hit_pct(sum_in, sum_cr, 0)
+    let summary = SessionSummary {
+        id: session_id.clone()
+        source: "codex"
+        title: final_title
+        project: proj
+        model: last_model.clone()
+        turns
+        input_tokens: sum_in
+        cache_read: sum_cr
+        cache_write: 0
+        output_tokens: sum_out
+        reasoning_tokens: sum_reas
+        total_tokens: total
+        cache_hit_pct: hit
+        est_cost_micros: estimate_cost_micros(last_model, sum_in, sum_cr, 0, sum_out, sum_reas)
+        saved_by_cache_micros: estimate_cache_savings_micros(last_model, sum_cr)
+        tool_calls: tcalls
+        tool_errors: 0
+        tool_bytes: tbytes
+        max_turn_input: max_in
+        updated_ms: 0
+    }
+    let (bscore, bflags) = score_session_bleed(summary)
+    let scored = SessionSummary { bleed_score: bscore, bleed_flags: bflags, ..summary }
+    (.Some(move scored), turns_out)
+}
+
+priv fn ingest_antigravity(
+    brain_dir: str,
+    mut sessions: Vec<SessionSummary>,
+    mut tools: Map<str, ToolAgg>,
+) -> u64 needs { std.sys.Fs } {
+    if brain_dir.is_empty() || !(std.sys.Fs.exists(brain_dir) ?? false) { return 0 }
+    let entries = std.sys.Fs.list(brain_dir) ?? []
+    let total_bytes: u64 = 0
+
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if !(ent.kind is .Dir) { continue }
+        let tpath = std.path.join(std.path.join(brain_dir, ent.name), ".system_generated/logs/transcript.jsonl")
+        if !(std.sys.Fs.exists(tpath) ?? false) { continue }
+        let raw = std.sys.Fs.read(tpath) ?? []
+        if raw.is_empty() { continue }
+        total_bytes = sat_add(total_bytes, raw.len())
+        let (sum_opt, _) = parse_antigravity_transcript(ent.name, raw.view_of(), mut tools, false)
+        if sum_opt is .Some(s) {
+            sessions.push(move s)
+        }
+    }
+    total_bytes
+}
+
+priv fn ingest_claude(
+    claude_dir: str,
+    mut sessions: Vec<SessionSummary>,
+    mut tools: Map<str, ToolAgg>,
+) -> u64 needs { std.sys.Fs } {
+    if claude_dir.is_empty() || !(std.sys.Fs.exists(claude_dir) ?? false) { return 0 }
+    let projects = std.sys.Fs.list(claude_dir) ?? []
+    let total_bytes: u64 = 0
+
+    for pi in 0..projects.len() {
+        let p = projects[pi]
+        if !(p.kind is .Dir) { continue }
+        let pdir = std.path.join(claude_dir, p.name)
+        let files = std.sys.Fs.list(pdir) ?? []
+        let proj_label = project_label(p.name.replace("-", "/"))
+        for fi in 0..files.len() {
+            let f = files[fi]
+            if !(f.kind is .File) || !f.name.ends_with(".jsonl") { continue }
+            let fpath = std.path.join(pdir, f.name)
+            let raw = std.sys.Fs.read(fpath) ?? []
+            if raw.is_empty() { continue }
+            total_bytes = sat_add(total_bytes, raw.len())
+            let sid = strip_jsonl_ext(f.name)
+            let (sum_opt, _) = parse_claude_transcript(sid, proj_label, raw.view_of(), mut tools, false)
+            if sum_opt is .Some(s) {
+                sessions.push(move s)
+            }
+        }
+    }
+    total_bytes
+}
+
+// Collect `.jsonl` paths up to 4 directories deep (handles Codex YYYY/MM/DD/rollout-*.jsonl).
+priv fn collect_jsonl_files(root: str, max_depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if root.is_empty() || !(std.sys.Fs.exists(root) ?? false) { return out }
+    let stack_dirs: Vec<str> = [root.clone()]
+    let stack_depth: Vec<u64> = [0]
+
+    while stack_dirs.len() > 0 {
+        let cur_dir = stack_dirs.pop() ?? ""
+        let cur_d = stack_depth.pop() ?? 0
+        if cur_dir.is_empty() { continue }
+        let entries = std.sys.Fs.list(cur_dir) ?? []
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let full = std.path.join(cur_dir, e.name)
+            if e.kind is .File && e.name.ends_with(".jsonl") {
+                out.push(move full)
+            } else if e.kind is .Dir && cur_d < max_depth {
+                stack_dirs.push(move full)
+                stack_depth.push(cur_d + 1)
+            }
+        }
+    }
+    out
+}
+
+priv fn ingest_codex(
+    codex_dir: str,
+    mut sessions: Vec<SessionSummary>,
+    mut tools: Map<str, ToolAgg>,
+) -> u64 needs { std.sys.Fs } {
+    let files = collect_jsonl_files(codex_dir, 4)
+    let total_bytes: u64 = 0
+    for i in 0..files.len() {
+        let fpath = files[i]
+        let raw = std.sys.Fs.read(fpath) ?? []
+        if raw.is_empty() { continue }
+        total_bytes = sat_add(total_bytes, raw.len())
+        let sid = strip_jsonl_ext(project_label(fpath))
+        let (sum_opt, _) = parse_codex_transcript(sid, raw.view_of(), mut tools, false)
+        if sum_opt is .Some(s) {
+            sessions.push(move s)
+        }
+    }
+    total_bytes
+}
+
+priv fn finalize_tools(tools_map: Map<str, ToolAgg>) -> Vec<ToolStat> {
+    let out: Vec<ToolStat> = []
+    tools_map.for_each { _, a =>
+        let avg = if a.calls > 0 { a.total_bytes / a.calls } else { 0 }
+        out.push(ToolStat {
+            name: a.name.clone()
+            source: a.source.clone()
+            calls: a.calls
+            errors: a.errors
+            total_bytes: a.total_bytes
+            avg_bytes: avg
+            max_bytes: a.max_bytes
+            est_tokens: a.total_bytes / 4
+        })
+    }
+    out.sort_by { a, b =>
+        if a.total_bytes > b.total_bytes { .Less }
+        else if a.total_bytes < b.total_bytes { .Greater }
+        else if a.calls > b.calls { .Less }
+        else if a.calls < b.calls { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+pub fn build_model_stats(sessions: Vec<SessionSummary>) -> Vec<ModelStat> {
+    let m: Map<str, ModelStat> = Map.new()
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        let key = "${s.source}:${s.model}"
+        if m.get_view(key) is .Some(ex) {
+            let inp = sat_add(ex.input_tokens, s.input_tokens)
+            let cr = sat_add(ex.cache_read, s.cache_read)
+            let cw = sat_add(ex.cache_write, s.cache_write)
+            let outp = sat_add(ex.output_tokens, s.output_tokens)
+            let reas = sat_add(ex.reasoning_tokens, s.reasoning_tokens)
+            m.insert(key, ModelStat {
+                model: ex.model.clone()
+                source: ex.source.clone()
+                sessions: ex.sessions + 1
+                turns: sat_add(ex.turns, s.turns)
+                input_tokens: inp
+                cache_read: cr
+                cache_write: cw
+                output_tokens: outp
+                reasoning_tokens: reas
+                total_tokens: calc_total_tokens(inp, cr, cw, outp, reas)
+                cache_hit_pct: calc_cache_hit_pct(inp, cr, cw)
+                est_cost_micros: sat_add(ex.est_cost_micros, s.est_cost_micros)
+                saved_by_cache_micros: sat_add(ex.saved_by_cache_micros, s.saved_by_cache_micros)
+            })
+        } else {
+            m.insert(key, ModelStat {
+                model: s.model.clone()
+                source: s.source.clone()
+                sessions: 1
+                turns: s.turns
+                input_tokens: s.input_tokens
+                cache_read: s.cache_read
+                cache_write: s.cache_write
+                output_tokens: s.output_tokens
+                reasoning_tokens: s.reasoning_tokens
+                total_tokens: s.total_tokens
+                cache_hit_pct: s.cache_hit_pct
+                est_cost_micros: s.est_cost_micros
+                saved_by_cache_micros: s.saved_by_cache_micros
+            })
+        }
+    }
+    let out: Vec<ModelStat> = []
+    m.for_each { _, st => out.push(st.clone()) }
+    out.sort_by { a, b =>
+        if a.total_tokens > b.total_tokens { .Less }
+        else if a.total_tokens < b.total_tokens { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+priv fn sev_rank(sev: str) -> u64 {
+    if sev == "CRITICAL" { 3 }
+    else if sev == "HIGH" { 2 }
+    else { 1 }
+}
+
+pub fn scan_all(paths: ScanPaths) -> OverviewReport needs { std.sys.Fs, std.sys.Clock } {
+    if paths.demo { return build_demo_overview() }
+
+    let t0 = std.sys.Clock.now()
+    let sessions: Vec<SessionSummary> = []
+    let tools_map: Map<str, ToolAgg> = Map.new()
+
+    let oc_bytes = ingest_opencode(paths.opencode_db, mut sessions, mut tools_map)
+    let oc_count = sessions.len()
+    let ag_bytes = ingest_antigravity(paths.antigravity_dir, mut sessions, mut tools_map)
+    let ag_count = sessions.len() - oc_count
+    let cl_bytes = ingest_claude(paths.claude_dir, mut sessions, mut tools_map)
+    let cl_count = sessions.len() - oc_count - ag_count
+    let cx_bytes = ingest_codex(paths.codex_dir, mut sessions, mut tools_map)
+    let cx_count = sessions.len() - oc_count - ag_count - cl_count
+
+    sessions.sort_by { a, b =>
+        if a.total_tokens > b.total_tokens { .Less }
+        else if a.total_tokens < b.total_tokens { .Greater }
+        else { .Equal }
+    }
+
+    let total_turns: u64 = 0
+    let total_in: u64 = 0
+    let total_cr: u64 = 0
+    let total_cw: u64 = 0
+    let total_out: u64 = 0
+    let total_reas: u64 = 0
+    let total_cost: u64 = 0
+    let total_saved: u64 = 0
+    let total_tcalls: u64 = 0
+    let total_tbytes: u64 = 0
+    let leaks: Vec<LeakFinding> = []
+
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        total_turns = sat_add(total_turns, s.turns)
+        total_in = sat_add(total_in, s.input_tokens)
+        total_cr = sat_add(total_cr, s.cache_read)
+        total_cw = sat_add(total_cw, s.cache_write)
+        total_out = sat_add(total_out, s.output_tokens)
+        total_reas = sat_add(total_reas, s.reasoning_tokens)
+        total_cost = sat_add(total_cost, s.est_cost_micros)
+        total_saved = sat_add(total_saved, s.saved_by_cache_micros)
+        total_tcalls = sat_add(total_tcalls, s.tool_calls)
+        total_tbytes = sat_add(total_tbytes, s.tool_bytes)
+
+        let sl = build_session_leaks(s)
+        Vec.append_move(mut leaks, move sl)
+    }
+
+    leaks.sort_by { a, b =>
+        let ra = sev_rank(a.severity)
+        let rb = sev_rank(b.severity)
+        if ra > rb { .Less }
+        else if ra < rb { .Greater }
+        else if a.impact_tokens > b.impact_tokens { .Less }
+        else if a.impact_tokens < b.impact_tokens { .Greater }
+        else { .Equal }
+    }
+
+    let models = build_model_stats(sessions)
+    let tools = finalize_tools(tools_map)
+    let grand_total = calc_total_tokens(total_in, total_cr, total_cw, total_out, total_reas)
+    let hit = calc_cache_hit_pct(total_in, total_cr, total_cw)
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms = if t1 > t0 { (t1 - t0) / 1_000_000 } else { 0 }
+    let bytes_scanned = sat_add(sat_add(oc_bytes, ag_bytes), sat_add(cl_bytes, cx_bytes))
+
+    OverviewReport {
+        scan_ms: elapsed_ms
+        bytes_scanned
+        total_sessions: sessions.len()
+        opencode_sessions: oc_count
+        antigravity_sessions: ag_count
+        claude_sessions: cl_count
+        codex_sessions: cx_count
+        total_turns
+        total_input: total_in
+        total_cache_read: total_cr
+        total_cache_write: total_cw
+        total_output: total_out
+        total_reasoning: total_reas
+        total_tokens: grand_total
+        overall_cache_hit_pct: hit
+        est_cost_micros: total_cost
+        saved_by_cache_micros: total_saved
+        total_tool_calls: total_tcalls
+        total_tool_bytes: total_tbytes
+        sessions
+        models
+        tools
+        leaks
+    }
+}
+
+pub fn load_session_detail(paths: ScanPaths, session_id_or_prefix: str) -> Option<SessionDetail> needs { std.sys.Fs } {
+    if session_id_or_prefix.is_empty() { return .None }
+    if paths.demo { return load_demo_session_detail(session_id_or_prefix) }
+
+    // 1. OpenCode DB
+    if !paths.opencode_db.is_empty() && (std.sys.Fs.exists(paths.opencode_db) ?? false) {
+        let oc_detail: Option<SessionDetail> = try {
+            let db = bsqlite.Database.open(paths.opencode_db)?
+            defer bsqlite.Database.close(move db)
+
+            let like_pat = "${session_id_or_prefix}%"
+            let s_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id_or_prefix), bsqlite.OwnedVal.text(like_pat)]
+            let srows = db.query_params(
+                "SELECT id, title, directory, model, COALESCE(tokens_input,0), COALESCE(tokens_output,0), COALESCE(tokens_reasoning,0), COALESCE(tokens_cache_read,0), COALESCE(tokens_cache_write,0), COALESCE(time_updated,0) FROM session_v2 WHERE id = ? OR id LIKE ? LIMIT 1",
+                s_params.view_of(),
+            )?
+
+            if srows.len() > 0 {
+                let id = if srows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let raw_title = if srows.cell(0, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let dir = if srows.cell(0, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let raw_model = if srows.cell(0, 3) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let inp_i = if srows.cell(0, 4) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let out_i = if srows.cell(0, 5) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let rea_i = if srows.cell(0, 6) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let cr_i = if srows.cell(0, 7) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let cw_i = if srows.cell(0, 8) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let upd_ms = if srows.cell(0, 9) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+
+                let inp = if inp_i > 0 { inp_i.to_u64() } else { 0 }
+                let outp = if out_i > 0 { out_i.to_u64() } else { 0 }
+                let reas = if rea_i > 0 { rea_i.to_u64() } else { 0 }
+                let cr = if cr_i > 0 { cr_i.to_u64() } else { 0 }
+                let cw = if cw_i > 0 { cw_i.to_u64() } else { 0 }
+
+                let turns: Vec<TurnTrace> = []
+                let max_in: u64 = 0
+                let m_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+                let mrows = db.query_params(
+                    "SELECT seq, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq ASC",
+                    m_params.view_of(),
+                )?
+                for i in 0..mrows.len() {
+                    let seq = if mrows.cell(i, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                    let data = if mrows.cell(i, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+                    if parse_opencode_assistant_msg(data, seq, turns.len() + 1) is .Some(tr) {
+                        if tr.input_tokens > max_in { max_in = tr.input_tokens }
+                        turns.push(move tr)
+                    }
+                }
+
+                let tmap: Map<str, ToolAgg> = Map.new()
+                let tcalls: u64 = 0
+                let terrs: u64 = 0
+                let tbytes: u64 = 0
+                let p_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+                let prows = db.query_params(
+                    "SELECT data FROM session_part WHERE session_id = ? AND type = 'tool'",
+                    p_params.view_of(),
+                )?
+                for i in 0..prows.len() {
+                    let data = if prows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+                    if data.is_empty() { continue }
+                    let blen = data.len()
+                    let (tname, is_err) = parse_opencode_tool_part(data)
+                    record_tool_agg(mut tmap, "opencode", tname, is_err, blen)
+                    tcalls += 1
+                    if is_err { terrs += 1 }
+                    tbytes = sat_add(tbytes, blen)
+                }
+
+                let model = extract_opencode_model_id(raw_model)
+                let summary = SessionSummary {
+                    id
+                    source: "opencode"
+                    title: sanitize_title(raw_title, 72)
+                    project: project_label(dir)
+                    model
+                    turns: turns.len()
+                    input_tokens: inp
+                    cache_read: cr
+                    cache_write: cw
+                    output_tokens: outp
+                    reasoning_tokens: reas
+                    total_tokens: calc_total_tokens(inp, cr, cw, outp, reas)
+                    cache_hit_pct: calc_cache_hit_pct(inp, cr, cw)
+                    est_cost_micros: estimate_cost_micros(model, inp, cr, cw, outp, reas)
+                    saved_by_cache_micros: estimate_cache_savings_micros(model, cr)
+                    tool_calls: tcalls
+                    tool_errors: terrs
+                    tool_bytes: tbytes
+                    max_turn_input: max_in
+                    updated_ms: upd_ms
+                }
+                let (bscore, bflags) = score_session_bleed(summary)
+                let scored = SessionSummary { bleed_score: bscore, bleed_flags: bflags, ..summary }
+                let leaks = build_session_leaks(scored)
+                let tools = finalize_tools(tmap)
+                .Some(SessionDetail { summary: scored, turns, tools, leaks })
+            } else {
+                .None
+            }
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+        if oc_detail is .Some(d) { return .Some(move d) }
+    }
+
+    // 2. Antigravity brain directory
+    if !paths.antigravity_dir.is_empty() && (std.sys.Fs.exists(paths.antigravity_dir) ?? false) {
+        let entries = std.sys.Fs.list(paths.antigravity_dir) ?? []
+        for i in 0..entries.len() {
+            let ent = entries[i]
+            if !(ent.kind is .Dir) { continue }
+            if ent.name == session_id_or_prefix || ent.name.starts_with(session_id_or_prefix) {
+                let tpath = std.path.join(std.path.join(paths.antigravity_dir, ent.name), ".system_generated/logs/transcript.jsonl")
+                if !(std.sys.Fs.exists(tpath) ?? false) { continue }
+                let raw = std.sys.Fs.read(tpath) ?? []
+                if raw.is_empty() { continue }
+                let tmap: Map<str, ToolAgg> = Map.new()
+                let (sum_opt, turns) = parse_antigravity_transcript(ent.name, raw.view_of(), mut tmap, true)
+                if sum_opt is .Some(s) {
+                    let leaks = build_session_leaks(s)
+                    let tools = finalize_tools(tmap)
+                    return .Some(SessionDetail { summary: s, turns, tools, leaks })
+                }
+            }
+        }
+    }
+
+    // 3. Claude Code projects directory
+    if !paths.claude_dir.is_empty() && (std.sys.Fs.exists(paths.claude_dir) ?? false) {
+        let projects = std.sys.Fs.list(paths.claude_dir) ?? []
+        for pi in 0..projects.len() {
+            let p = projects[pi]
+            if !(p.kind is .Dir) { continue }
+            let pdir = std.path.join(paths.claude_dir, p.name)
+            let files = std.sys.Fs.list(pdir) ?? []
+            let proj_label = project_label(p.name.replace("-", "/"))
+            for fi in 0..files.len() {
+                let f = files[fi]
+                if !(f.kind is .File) || !f.name.ends_with(".jsonl") { continue }
+                let sid = strip_jsonl_ext(f.name)
+                if sid == session_id_or_prefix || sid.starts_with(session_id_or_prefix) {
+                    let raw = std.sys.Fs.read(std.path.join(pdir, f.name)) ?? []
+                    if raw.is_empty() { continue }
+                    let tmap: Map<str, ToolAgg> = Map.new()
+                    let (sum_opt, turns) = parse_claude_transcript(sid, proj_label, raw.view_of(), mut tmap, true)
+                    if sum_opt is .Some(s) {
+                        let leaks = build_session_leaks(s)
+                        let tools = finalize_tools(tmap)
+                        return .Some(SessionDetail { summary: s, turns, tools, leaks })
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Codex CLI sessions tree
+    let codex_files = collect_jsonl_files(paths.codex_dir, 4)
+    for i in 0..codex_files.len() {
+        let fpath = codex_files[i]
+        let sid = strip_jsonl_ext(project_label(fpath))
+        if sid == session_id_or_prefix || sid.starts_with(session_id_or_prefix) {
+            let raw = std.sys.Fs.read(fpath) ?? []
+            if raw.is_empty() { continue }
+            let tmap: Map<str, ToolAgg> = Map.new()
+            let (sum_opt, turns) = parse_codex_transcript(sid, raw.view_of(), mut tmap, true)
+            if sum_opt is .Some(s) {
+                let leaks = build_session_leaks(s)
+                let tools = finalize_tools(tmap)
+                return .Some(SessionDetail { summary: s, turns, tools, leaks })
+            }
+        }
+    }
+
+    .None
+}

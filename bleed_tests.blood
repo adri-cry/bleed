@@ -1,0 +1,164 @@
+namespace bleed
+
+// Property-based test using Blood's built-in Tape generator & shrinker:
+// verifies token accounting & bleed score bounds across random inputs.
+test "accounting and bleed score invariants hold" (seed: u64, mut random: std.Tape) {
+    let inp = random.pick(50_000_000)
+    let cr = random.pick(200_000_000)
+    let cw = random.pick(10_000_000)
+    let outp = random.pick(2_000_000)
+    let reas = random.pick(2_000_000)
+    let turns = random.pick(500)
+    let tcalls = random.pick(2000)
+    let tbytes = random.pick(50_000_000)
+
+    let total = calc_total_tokens(inp, cr, cw, outp, reas)
+    let hit = calc_cache_hit_pct(inp, cr, cw)
+    assert hit <= 100
+    assert total >= inp
+    assert total >= cr
+
+    let s = SessionSummary {
+        id: "prop-1"
+        source: "opencode"
+        title: "prop"
+        project: "test"
+        model: "deepseek-v4.1-flash"
+        turns
+        input_tokens: inp
+        cache_read: cr
+        cache_write: cw
+        output_tokens: outp
+        reasoning_tokens: reas
+        total_tokens: total
+        cache_hit_pct: hit
+        tool_calls: tcalls
+        tool_bytes: tbytes
+        max_turn_input: inp
+    }
+    let (score, _) = score_session_bleed(s)
+    assert score <= 100
+
+    let cost_cached = estimate_cost_micros("gemini-4-neon-xhigh", inp, cr, cw, outp, reas)
+    let cost_uncached = estimate_cost_micros("gemini-4-neon-xhigh", sat_add(inp, cr), 0, cw, outp, reas)
+    assert cost_uncached >= cost_cached
+    assert fmt_usd(12_050_000) == "$12.05"
+    assert fmt_usd(940_000) == "$0.94"
+}
+
+// Capability-injected in-memory filesystem test covering Antigravity, Claude Code, and Codex CLI.
+test "multi-agent parsers extract sessions, cache splits, tools, and fix rules from MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // 1. Antigravity fixture
+        let ag_logs = "/mem/brain/ag-001/.system_generated/logs"
+        std.sys.Fs.make_dir_all(ag_logs)?
+        let ag_sample = r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nfix slow query in kocek\n</USER_REQUEST>"}
+{"type":"PLANNER_RESPONSE","step_index":"1","model":"gemini-4-neon-xhigh","input_tokens":"45000","cache_read_tokens":"0","output_tokens":"500","tool_calls":[{"name": "run_command", "args": {}}]}
+{"type":"GENERIC","step_index":"2","content":"huge output payload..."}
+{"type":"PLANNER_RESPONSE","step_index":"3","model":"gemini-4-neon-xhigh","input_tokens":"5000","cache_read_tokens":"45000","output_tokens":"300"}
+"#
+        std.sys.write_text("${ag_logs}/transcript.jsonl", ag_sample)?
+
+        // 2. Claude Code fixture (includes duplicate message id chunk + cache_creation + tool_use/tool_result)
+        let cl_proj = "/mem/claude/-Users-dev-myapp"
+        std.sys.Fs.make_dir_all(cl_proj)?
+        let cl_sample = r#"{"type":"user","message":{"role":"user","content":"refactor auth handler"}}
+{"type":"assistant","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1200,"cache_read_input_tokens":28000,"cache_creation_input_tokens":4000,"output_tokens":350},"content":[{"type":"tool_use","name":"Read","input":{}}]}}
+{"type":"assistant","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1200,"cache_read_input_tokens":28000,"cache_creation_input_tokens":4000,"output_tokens":350},"content":[]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"file contents here..."}]}}
+"#
+        std.sys.write_text("${cl_proj}/claude-sess-1.jsonl", cl_sample)?
+
+        // 3. Codex CLI fixture (nested YYYY/MM/DD; input_tokens includes cached_input_tokens, output includes reasoning)
+        let cx_dir = "/mem/codex/2026/12/24"
+        std.sys.Fs.make_dir_all(cx_dir)?
+        let cx_sample = r#"{"type":"session_meta","payload":{"id":"cx-1","cwd":"/home/dev/engine","model":"gpt-5-codex"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"optimize parser benchmark"}}
+{"type":"response_item","payload":{"type":"function_call","name":"shell_command"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"benchmark results..."}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":30000,"cached_input_tokens":24000,"output_tokens":900,"reasoning_output_tokens":600}}}}
+"#
+        std.sys.write_text("${cx_dir}/rollout-cx-1.jsonl", cx_sample)?
+
+        let paths = ScanPaths {
+            opencode_db: "/mem/missing.db"
+            antigravity_dir: "/mem/brain"
+            claude_dir: "/mem/claude"
+            codex_dir: "/mem/codex"
+        }
+        let rep = scan_all(paths.clone())
+        assert rep.total_sessions == 3
+        assert rep.antigravity_sessions == 1
+        assert rep.claude_sessions == 1
+        assert rep.codex_sessions == 1
+        assert rep.total_turns == 4
+        // Uncached input: AG (50000) + Claude (1200, deduped!) + Codex (30000 - 24000 = 6000) = 57200
+        assert rep.total_input == 57_200
+        // Cache read: AG (45000) + Claude (28000) + Codex (24000) = 97000
+        assert rep.total_cache_read == 97_000
+        assert rep.total_cache_write == 4_000
+        // Visible output: AG (800) + Claude (350) + Codex (900 - 600 = 300) = 1450
+        assert rep.total_output == 1_450
+        assert rep.total_reasoning == 600
+
+        let cl_det = load_session_detail(paths.clone(), "claude-sess")
+        assert cl_det is .Some(_)
+        if cl_det is .Some(d) {
+            assert d.summary.title == "refactor auth handler"
+            assert d.turns.len() == 1
+        }
+
+        let cx_det = load_session_detail(paths, "rollout-cx")
+        assert cx_det is .Some(_)
+        if cx_det is .Some(d) {
+            assert d.summary.title == "optimize parser benchmark"
+            assert d.summary.project == "engine"
+            assert d.turns.len() == 1
+            assert d.turns[0].input_tokens == 6_000
+            assert d.turns[0].cache_read == 24_000
+            assert d.turns[0].reasoning_tokens == 600
+        }
+    }
+}
+
+test "demo mode and bleed fix generator produce valid reports and rules" {
+    let rep = build_demo_overview()
+    assert rep.total_sessions == 6
+    assert rep.opencode_sessions == 2
+    assert rep.claude_sessions == 2
+    assert rep.codex_sessions == 1
+    assert rep.antigravity_sessions == 1
+    assert rep.leaks.len() > 0
+
+    let md = render_fix_markdown(rep)
+    assert md.contains("Token Discipline")
+    assert md.contains("Compact early")
+
+    let det = load_demo_session_detail("demo_oc1")
+    assert det is .Some(_)
+}
+
+// Socketless HTTP API test using Blood's built-in http.call over BleedApp layer.
+test "http endpoints serve studio html, overview json, fix markdown, and 404 without sockets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = ScanPaths { opencode_db: "", antigravity_dir: "", demo: true }
+        let initial = scan_all(paths)
+        let st = Shared.new_mutex<ServerState>(ServerState { paths, cached: initial })
+        provide { BleedApp(move st) } {
+            let r_home = http.call(.Get, "/")
+            assert r_home.status == 200
+
+            let r_api = http.call(.Get, "/api/overview")
+            assert r_api.status == 200
+
+            let r_fix = http.call(.Get, "/api/fix")
+            assert r_fix.status == 200
+
+            let r_demo = http.call(.Get, "/api/session/demo_oc1")
+            assert r_demo.status == 200
+
+            let r_missing = http.call(.Get, "/api/session/does-not-exist")
+            assert r_missing.status == 404
+        }
+    }
+}

@@ -1,0 +1,201 @@
+namespace bleed
+
+// Built-in showcase dataset (`bleed --demo`) so anyone trying bleed without local logs
+// can immediately explore all four supported agents, turn waterfalls, and leak diagnostics.
+priv struct DemoSpec {
+    id: str
+    source: str
+    title: str
+    project: str
+    model: str
+    turns: u64
+    inp: u64
+    cr: u64
+    cw: u64
+    outp: u64
+    reas: u64
+    tcalls: u64
+    tbytes: u64
+    max_in: u64
+}
+
+priv fn make_demo_session(d: DemoSpec) -> SessionSummary {
+    let total = calc_total_tokens(d.inp, d.cr, d.cw, d.outp, d.reas)
+    let hit = calc_cache_hit_pct(d.inp, d.cr, d.cw)
+    let base = SessionSummary {
+        id: d.id.clone()
+        source: d.source.clone()
+        title: d.title.clone()
+        project: d.project.clone()
+        model: d.model.clone()
+        turns: d.turns
+        input_tokens: d.inp
+        cache_read: d.cr
+        cache_write: d.cw
+        output_tokens: d.outp
+        reasoning_tokens: d.reas
+        total_tokens: total
+        cache_hit_pct: hit
+        est_cost_micros: estimate_cost_micros(d.model, d.inp, d.cr, d.cw, d.outp, d.reas)
+        saved_by_cache_micros: estimate_cache_savings_micros(d.model, d.cr)
+        tool_calls: d.tcalls
+        tool_errors: 1
+        tool_bytes: d.tbytes
+        max_turn_input: d.max_in
+        updated_ms: 1_798_000_000_000
+    }
+    let (sc, fl) = score_session_bleed(base)
+    SessionSummary { bleed_score: sc, bleed_flags: fl, ..base }
+}
+
+pub fn build_demo_overview() -> OverviewReport {
+    let sessions: Vec<SessionSummary> = [
+        make_demo_session(DemoSpec {
+            id: "demo_oc1", source: "opencode", title: "Refactor auth middleware & migrate SQLite WAL",
+            project: "payments-api", model: "deepseek-v4.1-flash", turns: 142, inp: 1_850_000, cr: 48_200_000, cw: 0,
+            outp: 98_000, reas: 245_000, tcalls: 312, tbytes: 6_400_000, max_in: 62_000,
+        }),
+        make_demo_session(DemoSpec {
+            id: "demo_ag2", source: "antigravity", title: "Audit Docker compose networking & TLS certs",
+            project: "infra-ops", model: "gemini-4-neon-xhigh", turns: 84, inp: 1_120_000, cr: 16_900_000, cw: 0,
+            outp: 88_000, reas: 0, tcalls: 175, tbytes: 2_280_000, max_in: 41_000,
+        }),
+        make_demo_session(DemoSpec {
+            id: "demo_cl3", source: "claude", title: "Debug flaky Playwright E2E checkout tests",
+            project: "web-storefront", model: "claude-sonnet-4-6", turns: 68, inp: 920_000, cr: 14_800_000, cw: 640_000,
+            outp: 64_000, reas: 0, tcalls: 148, tbytes: 3_150_000, max_in: 48_000,
+        }),
+        make_demo_session(DemoSpec {
+            id: "demo_cx4", source: "codex", title: "Build zero-copy CSV parser + benchmark suite",
+            project: "data-engine", model: "gpt-5-codex", turns: 54, inp: 780_000, cr: 9_400_000, cw: 0,
+            outp: 52_000, reas: 134_000, tcalls: 96, tbytes: 1_820_000, max_in: 39_000,
+        }),
+        make_demo_session(DemoSpec {
+            id: "demo_cl5", source: "claude", title: "Cold-cache model hop while reviewing PR #412",
+            project: "web-storefront", model: "claude-opus-4-6", turns: 19, inp: 640_000, cr: 290_000, cw: 180_000,
+            outp: 28_000, reas: 0, tcalls: 34, tbytes: 890_000, max_in: 58_000,
+        }),
+        make_demo_session(DemoSpec {
+            id: "demo_oc6", source: "opencode", title: "Add unit tests for date clamping helper",
+            project: "payments-api", model: "deepseek-v4.1-flash", turns: 11, inp: 24_000, cr: 380_000, cw: 0,
+            outp: 6_400, reas: 4_200, tcalls: 14, tbytes: 42_000, max_in: 6_500,
+        }),
+    ]
+
+    let tools: Vec<ToolStat> = [
+        ToolStat { name: "execute", source: "opencode", calls: 240, errors: 2, total_bytes: 5_200_000, avg_bytes: 21_666, max_bytes: 310_000, est_tokens: 1_300_000 },
+        ToolStat { name: "Read", source: "claude", calls: 64, errors: 0, total_bytes: 2_650_000, avg_bytes: 41_406, max_bytes: 185_000, est_tokens: 662_500 },
+        ToolStat { name: "shell_command", source: "codex", calls: 74, errors: 1, total_bytes: 1_620_000, avg_bytes: 21_891, max_bytes: 140_000, est_tokens: 405_000 },
+        ToolStat { name: "run_command", source: "antigravity", calls: 112, errors: 0, total_bytes: 1_540_000, avg_bytes: 13_750, max_bytes: 98_000, est_tokens: 385_000 },
+        ToolStat { name: "Bash", source: "claude", calls: 82, errors: 3, total_bytes: 1_390_000, avg_bytes: 16_951, max_bytes: 125_000, est_tokens: 347_500 },
+        ToolStat { name: "read", source: "opencode", calls: 38, errors: 0, total_bytes: 1_242_000, avg_bytes: 32_684, max_bytes: 164_000, est_tokens: 310_500 },
+        ToolStat { name: "read_file", source: "antigravity", calls: 63, errors: 0, total_bytes: 740_000, avg_bytes: 11_746, max_bytes: 72_000, est_tokens: 185_000 },
+    ]
+
+    let total_turns: u64 = 0
+    let total_in: u64 = 0
+    let total_cr: u64 = 0
+    let total_cw: u64 = 0
+    let total_out: u64 = 0
+    let total_reas: u64 = 0
+    let total_cost: u64 = 0
+    let total_saved: u64 = 0
+    let total_tcalls: u64 = 0
+    let total_tbytes: u64 = 0
+    let leaks: Vec<LeakFinding> = []
+
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        total_turns = sat_add(total_turns, s.turns)
+        total_in = sat_add(total_in, s.input_tokens)
+        total_cr = sat_add(total_cr, s.cache_read)
+        total_cw = sat_add(total_cw, s.cache_write)
+        total_out = sat_add(total_out, s.output_tokens)
+        total_reas = sat_add(total_reas, s.reasoning_tokens)
+        total_cost = sat_add(total_cost, s.est_cost_micros)
+        total_saved = sat_add(total_saved, s.saved_by_cache_micros)
+        total_tcalls = sat_add(total_tcalls, s.tool_calls)
+        total_tbytes = sat_add(total_tbytes, s.tool_bytes)
+        let sl = build_session_leaks(s)
+        Vec.append_move(mut leaks, move sl)
+    }
+
+    let models = build_model_stats(sessions)
+    OverviewReport {
+        scan_ms: 4
+        bytes_scanned: 18_420_000
+        total_sessions: sessions.len()
+        opencode_sessions: 2
+        antigravity_sessions: 1
+        claude_sessions: 2
+        codex_sessions: 1
+        total_turns
+        total_input: total_in
+        total_cache_read: total_cr
+        total_cache_write: total_cw
+        total_output: total_out
+        total_reasoning: total_reas
+        total_tokens: calc_total_tokens(total_in, total_cr, total_cw, total_out, total_reas)
+        overall_cache_hit_pct: calc_cache_hit_pct(total_in, total_cr, total_cw)
+        est_cost_micros: total_cost
+        saved_by_cache_micros: total_saved
+        total_tool_calls: total_tcalls
+        total_tool_bytes: total_tbytes
+        sessions
+        models
+        tools
+        leaks
+    }
+}
+
+pub fn load_demo_session_detail(id_or_prefix: str) -> Option<SessionDetail> {
+    let ov = build_demo_overview()
+    for i in 0..ov.sessions.len() {
+        let s = ov.sessions[i]
+        if s.id == id_or_prefix || s.id.starts_with(id_or_prefix) {
+            let n_turns = if s.turns > 40 { 40 } else if s.turns > 0 { s.turns } else { 1 }
+            let turns: Vec<TurnTrace> = []
+            let ctx: u64 = 12_000
+            for t in 1..=n_turns {
+                let is_cold = s.cache_hit_pct < 50 && (t % 4 == 1)
+                let spike_hit = t == 9 || t == 22 || is_cold
+                let inp = if spike_hit { 44_000 } else { 2_400 + (t * 210) }
+                let cr = if is_cold { ctx / 4 } else { ctx }
+                ctx = sat_add(ctx, if spike_hit { 22_000 } else { 3_800 })
+                let outp = 450 + ((t * 137) % 1_200)
+                let reas = if s.reasoning_tokens > 0 { outp * 2 } else { 0 }
+                let tot_ctx = sat_add(inp, cr)
+                let hit = calc_cache_hit_pct(inp, cr, 0)
+                let ttft = 650 + (tot_ctx / 250)
+                let tool_lbl = if spike_hit { "execute (unbounded stdout)" } else if t % 3 == 0 { "read_file" } else { "edit" }
+                turns.push(TurnTrace {
+                    turn_idx: t
+                    seq: t.to_i64()
+                    model: s.model.clone()
+                    input_tokens: inp
+                    cache_read: cr
+                    cache_write: 0
+                    output_tokens: outp
+                    reasoning_tokens: reas
+                    context_size: tot_ctx
+                    cache_hit_pct: hit
+                    ttft_ms: ttft
+                    duration_ms: ttft + 1_400
+                    tok_per_sec: 78
+                    tool_summary: tool_lbl
+                    is_spike: spike_hit
+                    spike_reason: if is_cold { "cache miss (${hit}%)" } else if spike_hit { "uncached spike +${fmt_tokens(inp)}" } else { "" }
+                })
+            }
+            let st_tools: Vec<ToolStat> = []
+            for ti in 0..ov.tools.len() {
+                if ov.tools[ti].source == s.source {
+                    st_tools.push(ov.tools[ti].clone())
+                }
+            }
+            let leaks = build_session_leaks(s)
+            return .Some(SessionDetail { summary: s.clone(), turns, tools: st_tools, leaks })
+        }
+    }
+    .None
+}

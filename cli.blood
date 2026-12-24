@@ -1,0 +1,237 @@
+namespace bleed
+
+const C_RESET: str = "\x1b[0m"
+const C_BOLD: str = "\x1b[1m"
+const C_DIM: str = "\x1b[2m"
+const C_RED: str = "\x1b[38;5;203m"
+const C_CRIMSON: str = "\x1b[38;5;197m"
+const C_GREEN: str = "\x1b[38;5;42m"
+const C_AMBER: str = "\x1b[38;5;214m"
+const C_CYAN: str = "\x1b[38;5;45m"
+const C_PURPLE: str = "\x1b[38;5;141m"
+const C_GRAY: str = "\x1b[38;5;244m"
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(' ')
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(' ')
+        }
+    }
+    out.push_str(s)
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn render_bar(val: u64, max_val: u64, width: u64, color: str) -> str {
+    let filled = if max_val > 0 {
+        let f = sat_mul(val, width) / max_val
+        if f > width { width } else if f == 0 && val > 0 { 1 } else { f }
+    } else {
+        0
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(color)
+    for _ in 0..filled {
+        out.push_str("█")
+    }
+    out.push_str(C_GRAY)
+    for _ in filled..width {
+        out.push_str("░")
+    }
+    out.push_str(C_RESET)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn score_badge(score: u64) -> str {
+    let txt = pad_left("${score}", 3)
+    if score >= 60 { "${C_CRIMSON}${C_BOLD}${txt}${C_RESET}" }
+    else if score >= 30 { "${C_AMBER}${txt}${C_RESET}" }
+    else { "${C_GREEN}${txt}${C_RESET}" }
+}
+
+priv fn sev_badge(sev: str) -> str {
+    if sev == "CRITICAL" { "${C_CRIMSON}${C_BOLD}[CRIT]${C_RESET}" }
+    else if sev == "HIGH" { "${C_AMBER}${C_BOLD}[HIGH]${C_RESET}" }
+    else { "${C_CYAN}[MED ]${C_RESET}" }
+}
+
+priv fn source_badge_cli(src: str) -> str {
+    if src == "opencode" { "${C_CRIMSON}OC${C_RESET}" }
+    else if src == "claude" { "${C_PURPLE}CL${C_RESET}" }
+    else if src == "codex" { "${C_GREEN}CX${C_RESET}" }
+    else { "${C_CYAN}AG${C_RESET}" }
+}
+
+priv fn source_code_short(src: str) -> str {
+    if src == "opencode" { "OC" }
+    else if src == "claude" { "CL" }
+    else if src == "codex" { "CX" }
+    else { "AG" }
+}
+
+priv fn source_counts_str(r: OverviewReport) -> str {
+    let parts: Vec<str> = []
+    if r.opencode_sessions > 0 { parts.push("${r.opencode_sessions} opencode") }
+    if r.claude_sessions > 0 { parts.push("${r.claude_sessions} claude") }
+    if r.codex_sessions > 0 { parts.push("${r.codex_sessions} codex") }
+    if r.antigravity_sessions > 0 { parts.push("${r.antigravity_sessions} antigravity") }
+    if parts.is_empty() { return "no agents found" }
+    std.text.join(parts, ", ")
+}
+
+pub fn render_overview_cli(r: OverviewReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\n${C_CRIMSON}${C_BOLD}● bleed${C_RESET} ${C_DIM}AI Agent Token & Trace Profiler (pure Blood + bsqlite)${C_RESET}\n")
+    out.push_str("${C_GRAY}  scanned ${fmt_bytes(r.bytes_scanned)} across ${r.total_sessions} sessions (${source_counts_str(r)}) in ${r.scan_ms} ms${C_RESET}\n\n")
+
+    out.push_str("${C_BOLD}SUMMARY${C_RESET}\n")
+    out.push_str("  Total Tokens : ${C_BOLD}${fmt_tokens(r.total_tokens)}${C_RESET}  (in: ${C_RED}${fmt_tokens(r.total_input)}${C_RESET}  cache: ${C_GREEN}${fmt_tokens(r.total_cache_read)}${C_RESET}  out: ${C_CYAN}${fmt_tokens(r.total_output)}${C_RESET}  think: ${C_AMBER}${fmt_tokens(r.total_reasoning)}${C_RESET})\n")
+    out.push_str("  Cache Hit    : ${C_GREEN}${C_BOLD}${r.overall_cache_hit_pct}%${C_RESET}  ${C_DIM}(est. API eq: ${fmt_usd(r.est_cost_micros)} | saved by cache: ${fmt_usd(r.saved_by_cache_micros)})${C_RESET}\n")
+    out.push_str("  Tool Bloat   : ${C_AMBER}${fmt_bytes(r.total_tool_bytes)}${C_RESET} across ${r.total_tool_calls} calls (~${fmt_tokens(r.total_tool_bytes / 4)} context tokens)\n")
+    out.push_str("  Bleed Alerts : ${C_CRIMSON}${r.leaks.len()} findings${C_RESET}\n\n")
+
+    out.push_str("${C_BOLD}TOP TOKEN BLEEDERS${C_RESET}\n")
+    let top_n = if r.sessions.len() < 12 { r.sessions.len() } else { 12 }
+    let max_tok = if top_n > 0 { r.sessions[0].total_tokens } else { 1 }
+    out.push_str("${C_GRAY}  SCORE  SRC  ID        TOTAL     UNCACHED  CACHE  TURNS  BAR               TITLE${C_RESET}\n")
+    for i in 0..top_n {
+        let s = r.sessions[i]
+        let src_tag = source_badge_cli(s.source)
+        let sid = pad_right(short_id(s.id, 8), 8)
+        let tot = pad_left(fmt_tokens(s.total_tokens), 8)
+        let unc = pad_left(fmt_tokens(s.input_tokens), 8)
+        let hit = pad_left("${s.cache_hit_pct}%", 4)
+        let trn = pad_left("${s.turns}", 5)
+        let bar_col = if s.bleed_score >= 60 { C_CRIMSON } else if s.bleed_score >= 30 { C_AMBER } else { C_GREEN }
+        let bar = render_bar(s.total_tokens, max_tok, 16, bar_col)
+        let ttl = truncate_utf8(s.title, 38)
+        out.push_str("   ${score_badge(s.bleed_score)}   ${src_tag}  ${C_DIM}${sid}${C_RESET}  ${tot}  ${unc}  ${hit}  ${trn}  ${bar}  ${ttl}\n")
+    }
+
+    out.push_str("\n${C_BOLD}TOP TOOL PAYLOAD BLOAT${C_RESET}\n")
+    let top_t = if r.tools.len() < 8 { r.tools.len() } else { 8 }
+    let max_tb = if top_t > 0 { r.tools[0].total_bytes } else { 1 }
+    for i in 0..top_t {
+        let t = r.tools[i]
+        let nm = pad_right(truncate_utf8(t.name, 16), 16)
+        let src_t = source_code_short(t.source)
+        let tb = pad_left(fmt_bytes(t.total_bytes), 9)
+        let calls = pad_left("${t.calls}", 5)
+        let avg = pad_left(fmt_bytes(t.avg_bytes), 8)
+        let bar = render_bar(t.total_bytes, max_tb, 16, C_AMBER)
+        out.push_str("  ${C_DIM}${src_t}${C_RESET} ${nm} ${tb}  ${calls} calls  avg ${avg}  ${bar}\n")
+    }
+
+    if r.leaks.len() > 0 {
+        out.push_str("\n${C_BOLD}TOP LEAK FINDINGS${C_RESET}\n")
+        let top_l = if r.leaks.len() < 6 { r.leaks.len() } else { 6 }
+        for i in 0..top_l {
+            let l = r.leaks[i]
+            let sid = short_id(l.session_id, 8)
+            out.push_str("  ${sev_badge(l.severity)} ${C_BOLD}${l.title}${C_RESET} ${C_DIM}(${sid} · ${truncate_utf8(l.session_title, 30)})${C_RESET}\n")
+            out.push_str("         ${l.detail}\n")
+            out.push_str("         ${C_GREEN}fix:${C_RESET} ${l.advice}\n")
+        }
+    }
+
+    out.push_str("\n${C_DIM}Tip: `bleed serve` for interactive Studio UI, `bleed fix` for AGENTS.md rules, `bleed inspect <id>` for turn waterfall${C_RESET}\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn render_leaks_cli(r: OverviewReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\n${C_CRIMSON}${C_BOLD}● bleed leaks${C_RESET} ${C_DIM}(${r.leaks.len()} findings across ${r.total_sessions} sessions, ${r.scan_ms} ms)${C_RESET}\n\n")
+    if r.leaks.is_empty() {
+        out.push_str("  ${C_GREEN}No major token leaks detected!${C_RESET}\n")
+        return (try out.to_str()).ok() ?? ""
+    }
+    let lim = if r.leaks.len() < 30 { r.leaks.len() } else { 30 }
+    for i in 0..lim {
+        let l = r.leaks[i]
+        let sid = short_id(l.session_id, 10)
+        out.push_str("${sev_badge(l.severity)} ${C_BOLD}${l.title}${C_RESET} ${C_DIM}[${l.code}]${C_RESET}\n")
+        out.push_str("  session : ${sid} (${l.source}): ${l.session_title}\n")
+        out.push_str("  impact  : ${l.detail}\n")
+        out.push_str("  advice  : ${C_GREEN}${l.advice}${C_RESET}\n\n")
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn render_session_detail_cli(d: SessionDetail) -> str {
+    let s = d.summary
+    let out = std.bytes.Bytes.new()
+    out.push_str("\n${C_CRIMSON}${C_BOLD}● bleed inspect${C_RESET} ${C_BOLD}${s.title}${C_RESET}\n")
+    out.push_str("  id=${s.id}  source=${s.source}  model=${s.model}  bleed=${score_badge(s.bleed_score)}/100\n")
+    out.push_str("  total=${fmt_tokens(s.total_tokens)}  in=${fmt_tokens(s.input_tokens)}  cache=${fmt_tokens(s.cache_read)} (${s.cache_hit_pct}%)  out=${fmt_tokens(s.output_tokens)}  think=${fmt_tokens(s.reasoning_tokens)}\n")
+    out.push_str("  tools=${s.tool_calls} calls (${fmt_bytes(s.tool_bytes)})  est_api=${fmt_usd(s.est_cost_micros)}  cache_saved=${fmt_usd(s.saved_by_cache_micros)}\n\n")
+
+    if d.turns.len() > 0 {
+        out.push_str("${C_BOLD}TURN WATERFALL (${d.turns.len()} turns)${C_RESET}\n")
+        let max_ctx: u64 = 1
+        for i in 0..d.turns.len() {
+            if d.turns[i].context_size > max_ctx { max_ctx = d.turns[i].context_size }
+        }
+        out.push_str("${C_GRAY}  #     CTX       UNCACHED  CACHE  OUT     TTFT    CONTEXT GROWTH${C_RESET}\n")
+        let lim = if d.turns.len() < 40 { d.turns.len() } else { 40 }
+        for i in 0..lim {
+            let t = d.turns[i]
+            let idx = pad_left("${t.turn_idx}", 4)
+            let ctx = pad_left(fmt_tokens(t.context_size), 8)
+            let unc = pad_left(fmt_tokens(t.input_tokens), 8)
+            let hit = pad_left("${t.cache_hit_pct}%", 4)
+            let outp = pad_left(fmt_tokens(sat_add(t.output_tokens, t.reasoning_tokens)), 6)
+            let ttft = pad_left(if t.ttft_ms > 0 { "${t.ttft_ms}ms" } else { "-" }, 6)
+            let col = if t.is_spike { C_CRIMSON } else { C_GREEN }
+            let bar = render_bar(t.context_size, max_ctx, 22, col)
+            let spike = if t.is_spike { " ${C_CRIMSON}▲ ${t.spike_reason}${C_RESET}" } else { "" }
+            out.push_str("  ${idx}  ${ctx}  ${unc}  ${hit}  ${outp}  ${ttft}  ${bar}${spike}\n")
+        }
+        if d.turns.len() > lim {
+            out.push_str("  ${C_DIM}... +${d.turns.len() - lim} more turns (view all in `bleed serve`)${C_RESET}\n")
+        }
+    }
+
+    if d.tools.len() > 0 {
+        out.push_str("\n${C_BOLD}SESSION TOOLS${C_RESET}\n")
+        for i in 0..d.tools.len() {
+            let t = d.tools[i]
+            out.push_str("  - ${pad_right(t.name, 18)} ${pad_left("${t.calls}", 4)} calls  ${pad_left(fmt_bytes(t.total_bytes), 9)}  avg ${fmt_bytes(t.avg_bytes)}\n")
+        }
+    }
+
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn render_help_cli() -> str {
+    """
+    bleed: AI Agent Token & Trace Profiler (written in pure Blood)
+
+    USAGE:
+      bleed [serve] [--port 7337]   Launch interactive Bleed Studio web UI (127.0.0.1)
+      bleed scan                    Fast ANSI summary across OpenCode, Claude, Codex & Antigravity
+      bleed leaks                   Ranked token bleed findings & concrete fixes
+      bleed inspect <session-id>    Turn-by-turn context growth waterfall (ID prefix OK)
+      bleed fix                     Generate tailored token-saving rules for AGENTS.md / CLAUDE.md
+      bleed json                    Emit full OverviewReport as JSON
+      bleed --help                  Show this help
+
+    OPTIONS:
+      --demo                        Use built-in multi-agent demo dataset (no local logs needed)
+      --port <num>                  HTTP port for `bleed serve` (default: 7337)
+      --db <path>                   Custom opencode.db path
+      --claude <dir>                Custom Claude Code projects directory
+      --codex <dir>                 Custom Codex CLI sessions directory
+      --brain <dir>                 Custom Antigravity brain directory
+    """
+}

@@ -1,0 +1,80 @@
+namespace bleed
+
+pub struct ServerState {
+    pub paths: ScanPaths
+    pub cached: OverviewReport
+}
+
+pub layer BleedApp(move state: Shared<Mutex<ServerState>>): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/api/overview", 2)?
+        b.add(.Post, "/api/rescan", 3)?
+        b.add(.Get, "/api/session/{id}", 4)?
+        b.add(.Get, "/api/fix", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            1 => http.Response.html(200, http.SafeHtml.raw_trusted(studio_html()))
+            2 => {
+                let rep = Shared.with_mutex(state, { st => st.cached.clone() })
+                http.Response.json(200, rep)
+            }
+            3 => {
+                let paths = Shared.with_mutex(state, { st => st.paths.clone() })
+                let fresh = scan_all(paths)
+                Shared.with_mutex(state, { mut st => st.cached = fresh.clone() })
+                http.Response.json(200, fresh)
+            }
+            4 => {
+                let sid = req.param(0) ?? ""
+                let paths = Shared.with_mutex(state, { st => st.paths.clone() })
+                if load_session_detail(paths, sid) is .Some(detail) {
+                    http.Response.json(200, detail)
+                } else {
+                    http.Response.error_json(404, "not_found", "session not found")
+                }
+            }
+            5 => {
+                let rep = Shared.with_mutex(state, { st => st.cached.clone() })
+                http.Response.text(200, render_fix_markdown(rep))
+            }
+            _ => http.Response.error_json(404, "not_found", "unknown route")
+        }
+    }
+}
+
+pub fn run_server(paths: ScanPaths, port: u16) -> u8 needs { std.sys.Host } {
+    let initial = scan_all(paths)
+    std.sys.Stdio.eprintln("● bleed studio listening on http://127.0.0.1:${port}")
+    std.sys.Stdio.eprintln("  scanned ${fmt_bytes(initial.bytes_scanned)} (${initial.total_sessions} sessions) in ${initial.scan_ms} ms")
+    std.sys.Stdio.eprintln("  press Ctrl-C to stop")
+
+    let st = Shared.new_mutex<ServerState>(ServerState {
+        paths: paths.clone()
+        cached: initial.clone()
+    })
+
+    let res = try {
+        provide { BleedApp(move st) } {
+            let listener = http.listen(port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { signals.close() ?? () }
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bleed: failed to bind 127.0.0.1:${port}")
+            1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("bleed: route conflict")
+            1u8
+        }
+    }
+    res
+}

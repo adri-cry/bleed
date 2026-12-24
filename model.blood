@@ -1,0 +1,532 @@
+namespace bleed
+
+@derive(std.Json, Eq, Show)
+pub struct SessionSummary {
+    pub id: str
+    pub source: str
+    pub title: str
+    pub project: str
+    pub model: str
+    pub turns: u64 = 0
+    pub input_tokens: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub output_tokens: u64 = 0
+    pub reasoning_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub cache_hit_pct: u64 = 0
+    pub est_cost_micros: u64 = 0
+    pub saved_by_cache_micros: u64 = 0
+    pub bleed_score: u64 = 0
+    pub bleed_flags: Vec<str> = []
+    pub tool_calls: u64 = 0
+    pub tool_errors: u64 = 0
+    pub tool_bytes: u64 = 0
+    pub max_turn_input: u64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TurnTrace {
+    pub turn_idx: u64
+    pub seq: i64 = 0
+    pub model: str = ""
+    pub input_tokens: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub output_tokens: u64 = 0
+    pub reasoning_tokens: u64 = 0
+    pub context_size: u64 = 0
+    pub cache_hit_pct: u64 = 0
+    pub ttft_ms: u64 = 0
+    pub duration_ms: u64 = 0
+    pub tok_per_sec: u64 = 0
+    pub tool_summary: str = ""
+    pub is_spike: bool = false
+    pub spike_reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolStat {
+    pub name: str
+    pub source: str
+    pub calls: u64 = 0
+    pub errors: u64 = 0
+    pub total_bytes: u64 = 0
+    pub avg_bytes: u64 = 0
+    pub max_bytes: u64 = 0
+    pub est_tokens: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelStat {
+    pub model: str
+    pub source: str
+    pub sessions: u64 = 0
+    pub turns: u64 = 0
+    pub input_tokens: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub output_tokens: u64 = 0
+    pub reasoning_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub cache_hit_pct: u64 = 0
+    pub est_cost_micros: u64 = 0
+    pub saved_by_cache_micros: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LeakFinding {
+    pub severity: str
+    pub code: str
+    pub title: str
+    pub detail: str
+    pub session_id: str
+    pub session_title: str
+    pub source: str
+    pub impact_tokens: u64 = 0
+    pub advice: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OverviewReport {
+    pub scan_ms: u64 = 0
+    pub bytes_scanned: u64 = 0
+    pub total_sessions: u64 = 0
+    pub opencode_sessions: u64 = 0
+    pub antigravity_sessions: u64 = 0
+    pub claude_sessions: u64 = 0
+    pub codex_sessions: u64 = 0
+    pub total_turns: u64 = 0
+    pub total_input: u64 = 0
+    pub total_cache_read: u64 = 0
+    pub total_cache_write: u64 = 0
+    pub total_output: u64 = 0
+    pub total_reasoning: u64 = 0
+    pub total_tokens: u64 = 0
+    pub overall_cache_hit_pct: u64 = 0
+    pub est_cost_micros: u64 = 0
+    pub saved_by_cache_micros: u64 = 0
+    pub total_tool_calls: u64 = 0
+    pub total_tool_bytes: u64 = 0
+    pub sessions: Vec<SessionSummary> = []
+    pub models: Vec<ModelStat> = []
+    pub tools: Vec<ToolStat> = []
+    pub leaks: Vec<LeakFinding> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionDetail {
+    pub summary: SessionSummary
+    pub turns: Vec<TurnTrace> = []
+    pub tools: Vec<ToolStat> = []
+    pub leaks: Vec<LeakFinding> = []
+}
+
+// Saturating addition avoids runtime overflow traps on huge aggregate token counts.
+pub fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub fn calc_total_tokens(
+    input_tokens: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+) -> u64 {
+    let a = sat_add(input_tokens, cache_read)
+    let b = sat_add(a, cache_write)
+    let c = sat_add(b, output_tokens)
+    sat_add(c, reasoning_tokens)
+}
+
+// Cache hit percentage over total prompt tokens (uncached input + cache_read + cache_write).
+pub fn calc_cache_hit_pct(input_tokens: u64, cache_read: u64, cache_write: u64) -> u64 {
+    let prompt = sat_add(sat_add(input_tokens, cache_read), cache_write)
+    if prompt == 0 { return 0 }
+    let pct = sat_mul(cache_read, 100) / prompt
+    if pct > 100 { 100 } else { pct }
+}
+
+// Reference API list pricing in cents per 1M tokens: (input, cache_read, cache_write, output).
+// Used to compute equivalent API cost and prompt-cache savings even on free/subscription tiers.
+@derive(Copy)
+priv struct ModelRates {
+    input_c_per_m: u64
+    cache_read_c_per_m: u64
+    cache_write_c_per_m: u64
+    output_c_per_m: u64
+}
+
+priv fn rates_for_model(model: str) -> ModelRates {
+    if model.contains("opus") {
+        return ModelRates { input_c_per_m: 1500, cache_read_c_per_m: 150, cache_write_c_per_m: 1875, output_c_per_m: 7500 }
+    }
+    if model.contains("sonnet") || model.contains("claude") {
+        return ModelRates { input_c_per_m: 300, cache_read_c_per_m: 30, cache_write_c_per_m: 375, output_c_per_m: 1500 }
+    }
+    if model.contains("neon") || model.contains("pro") {
+        return ModelRates { input_c_per_m: 250, cache_read_c_per_m: 25, cache_write_c_per_m: 250, output_c_per_m: 1000 }
+    }
+    if model.contains("carbon") || model.contains("argon") {
+        return ModelRates { input_c_per_m: 125, cache_read_c_per_m: 13, cache_write_c_per_m: 125, output_c_per_m: 500 }
+    }
+    if model.contains("hydrogen") || model.contains("flash") && model.contains("gemini") {
+        return ModelRates { input_c_per_m: 30, cache_read_c_per_m: 3, cache_write_c_per_m: 30, output_c_per_m: 250 }
+    }
+    if model.contains("gpt-5") || model.contains("codex") || model.contains("o3") || model.contains("o4") {
+        return ModelRates { input_c_per_m: 200, cache_read_c_per_m: 20, cache_write_c_per_m: 200, output_c_per_m: 800 }
+    }
+    if model.contains("deepseek") {
+        return ModelRates { input_c_per_m: 27, cache_read_c_per_m: 7, cache_write_c_per_m: 27, output_c_per_m: 110 }
+    }
+    if model.contains("glm") || model.contains("muse") {
+        return ModelRates { input_c_per_m: 50, cache_read_c_per_m: 10, cache_write_c_per_m: 50, output_c_per_m: 200 }
+    }
+    ModelRates { input_c_per_m: 100, cache_read_c_per_m: 10, cache_write_c_per_m: 100, output_c_per_m: 400 }
+}
+
+// Convert tokens + cents-per-1M-tokens into micro-USD ($0.000001).
+// 1 cent = 10,000 micro-USD, so tokens * cents_per_m * 10_000 / 1_000_000 = tokens * cents_per_m / 100.
+priv fn tokens_to_micros(tokens: u64, cents_per_m: u64) -> u64 {
+    sat_mul(tokens, cents_per_m) / 100
+}
+
+pub fn estimate_cost_micros(
+    model: str,
+    input_tokens: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+) -> u64 {
+    let r = rates_for_model(model)
+    let c_in = tokens_to_micros(input_tokens, r.input_c_per_m)
+    let c_cr = tokens_to_micros(cache_read, r.cache_read_c_per_m)
+    let c_cw = tokens_to_micros(cache_write, r.cache_write_c_per_m)
+    let c_out = tokens_to_micros(sat_add(output_tokens, reasoning_tokens), r.output_c_per_m)
+    sat_add(sat_add(c_in, c_cr), sat_add(c_cw, c_out))
+}
+
+pub fn estimate_cache_savings_micros(model: str, cache_read: u64) -> u64 {
+    let r = rates_for_model(model)
+    if r.input_c_per_m <= r.cache_read_c_per_m { return 0 }
+    let delta = r.input_c_per_m - r.cache_read_c_per_m
+    tokens_to_micros(cache_read, delta)
+}
+
+// Score how severely a session is bleeding tokens (0..=100) and return diagnostic flags.
+pub fn score_session_bleed(s: SessionSummary) -> (u64, Vec<str>) {
+    let score: u64 = 0
+    let flags: Vec<str> = []
+
+    let prompt = sat_add(sat_add(s.input_tokens, s.cache_read), s.cache_write)
+    let avg_ctx = if s.turns > 0 { prompt / s.turns } else { 0 }
+
+    // 1. Context snowball: huge cumulative context or massive average prompt per turn.
+    if s.total_tokens >= 20_000_000 || avg_ctx >= 80_000 {
+        score += 35
+        flags.push("CONTEXT_SNOWBALL")
+    } else if s.total_tokens >= 5_000_000 || avg_ctx >= 40_000 {
+        score += 20
+        flags.push("CONTEXT_HEAVY")
+    }
+
+    // 2. Cold cache / cache invalidation storm on multi-turn sessions.
+    if s.turns >= 4 && s.input_tokens >= 30_000 && s.cache_hit_pct < 50 {
+        score += 30
+        flags.push("CACHE_COLD")
+    } else if s.turns >= 6 && s.input_tokens >= 100_000 && s.cache_hit_pct < 75 {
+        score += 18
+        flags.push("CACHE_CHURN")
+    }
+
+    // 3. Tool output flood (large stdout/file dumps pushed into context).
+    let avg_tool = if s.tool_calls > 0 { s.tool_bytes / s.tool_calls } else { 0 }
+    if s.tool_bytes >= 1_000_000 || (s.tool_calls >= 3 && avg_tool >= 24_000) {
+        score += 25
+        flags.push("TOOL_FLOOD")
+    } else if s.tool_bytes >= 250_000 || (s.tool_calls >= 3 && avg_tool >= 12_000) {
+        score += 12
+        flags.push("TOOL_HEAVY")
+    }
+
+    // 4. Reasoning overhead dominating actual visible output.
+    if s.reasoning_tokens >= 30_000 && s.reasoning_tokens > sat_mul(s.output_tokens, 2) {
+        score += 15
+        flags.push("REASONING_HEAVY")
+    }
+
+    // 5. Large single-turn uncached input spike.
+    if s.max_turn_input >= 40_000 {
+        score += 15
+        flags.push("SPIKE_TURN")
+    } else if s.max_turn_input >= 20_000 {
+        score += 8
+        flags.push("SPIKE_TURN")
+    }
+
+    let capped = if score > 100 { 100 } else { score }
+    (capped, flags)
+}
+
+pub fn build_session_leaks(s: SessionSummary) -> Vec<LeakFinding> {
+    let out: Vec<LeakFinding> = []
+    let prompt = sat_add(sat_add(s.input_tokens, s.cache_read), s.cache_write)
+    let avg_ctx = if s.turns > 0 { prompt / s.turns } else { 0 }
+
+    if s.total_tokens >= 20_000_000 || avg_ctx >= 80_000 {
+        out.push(LeakFinding {
+            severity: "CRITICAL"
+            code: "CONTEXT_SNOWBALL"
+            title: "Context snowball across ${s.turns} turns"
+            detail: "${fmt_tokens(s.total_tokens)} total tokens (avg ${fmt_tokens(avg_ctx)}/turn) re-sent repeatedly."
+            session_id: s.id.clone()
+            session_title: s.title.clone()
+            source: s.source.clone()
+            impact_tokens: s.total_tokens
+            advice: "Compact or start a fresh session every 20-30 turns once context passes 40k tokens."
+        })
+    } else if s.total_tokens >= 5_000_000 {
+        out.push(LeakFinding {
+            severity: "HIGH"
+            code: "CONTEXT_HEAVY"
+            title: "Heavy long-running session (${s.turns} turns)"
+            detail: "${fmt_tokens(s.total_tokens)} total tokens with ${fmt_tokens(s.input_tokens)} uncached input."
+            session_id: s.id.clone()
+            session_title: s.title.clone()
+            source: s.source.clone()
+            impact_tokens: s.total_tokens
+            advice: "Use /compact or split independent subtasks into separate threads."
+        })
+    }
+
+    if s.turns >= 4 && s.input_tokens >= 30_000 && s.cache_hit_pct < 50 {
+        out.push(LeakFinding {
+            severity: "CRITICAL"
+            code: "CACHE_COLD"
+            title: "Severe cache miss (${s.cache_hit_pct}% hit rate)"
+            detail: "${fmt_tokens(s.input_tokens)} uncached input tokens across ${s.turns} turns."
+            session_id: s.id.clone()
+            session_title: s.title.clone()
+            source: s.source.clone()
+            impact_tokens: s.input_tokens
+            advice: "Avoid switching models mid-session or pausing past cache TTL (~5 min) on huge contexts."
+        })
+    } else if s.turns >= 6 && s.input_tokens >= 100_000 && s.cache_hit_pct < 75 {
+        out.push(LeakFinding {
+            severity: "HIGH"
+            code: "CACHE_CHURN"
+            title: "Prompt cache churn (${s.cache_hit_pct}% hit rate)"
+            detail: "${fmt_tokens(s.input_tokens)} tokens re-billed as fresh input."
+            session_id: s.id.clone()
+            session_title: s.title.clone()
+            source: s.source.clone()
+            impact_tokens: s.input_tokens
+            advice: "Keep system prompts/tools stable and batch file reads before editing."
+        })
+    }
+
+    let avg_tool = if s.tool_calls > 0 { s.tool_bytes / s.tool_calls } else { 0 }
+    if s.tool_bytes >= 500_000 || (s.tool_calls >= 3 && avg_tool >= 20_000) {
+        let sev = if s.tool_bytes >= 2_000_000 { "CRITICAL" } else { "HIGH" }
+        out.push(LeakFinding {
+            severity: sev
+            code: "TOOL_FLOOD"
+            title: "Tool output flood (${fmt_bytes(s.tool_bytes)} across ${s.tool_calls} calls)"
+            detail: "Average ${fmt_bytes(avg_tool)}/call (~${fmt_tokens(s.tool_bytes / 4)} tokens injected into context)."
+            session_id: s.id.clone()
+            session_title: s.title.clone()
+            source: s.source.clone()
+            impact_tokens: s.tool_bytes / 4
+            advice: "Pipe shell commands through head/tail/grep and read specific line ranges instead of whole files."
+        })
+    }
+
+    if s.reasoning_tokens >= 30_000 && s.reasoning_tokens > sat_mul(s.output_tokens, 2) {
+        out.push(LeakFinding {
+            severity: "MEDIUM"
+            code: "REASONING_HEAVY"
+            title: "High thinking/reasoning overhead"
+            detail: "${fmt_tokens(s.reasoning_tokens)} reasoning tokens vs ${fmt_tokens(s.output_tokens)} visible output tokens."
+            session_id: s.id.clone()
+            session_title: s.title.clone()
+            source: s.source.clone()
+            impact_tokens: s.reasoning_tokens
+            advice: "Drop reasoning effort to medium/low for routine edits and shell checks."
+        })
+    }
+
+    if s.max_turn_input >= 35_000 {
+        out.push(LeakFinding {
+            severity: "HIGH"
+            code: "SPIKE_TURN"
+            title: "Single-turn uncached spike (${fmt_tokens(s.max_turn_input)} tokens)"
+            detail: "One turn injected ${fmt_tokens(s.max_turn_input)} fresh tokens, inflating every subsequent turn."
+            session_id: s.id.clone()
+            session_title: s.title.clone()
+            source: s.source.clone()
+            impact_tokens: s.max_turn_input
+            advice: "Inspect the turn waterfall to see which file read or command dump caused the spike."
+        })
+    }
+
+    out
+}
+
+pub fn fmt_tokens(n: u64) -> str {
+    if n >= 1_000_000_000 {
+        let whole = n / 1_000_000_000
+        let frac = (n % 1_000_000_000) / 100_000_000
+        return "${whole}.${frac}B"
+    }
+    if n >= 1_000_000 {
+        let whole = n / 1_000_000
+        let frac = (n % 1_000_000) / 100_000
+        return "${whole}.${frac}M"
+    }
+    if n >= 1_000 {
+        let whole = n / 1_000
+        let frac = (n % 1_000) / 100
+        return "${whole}.${frac}K"
+    }
+    "${n}"
+}
+
+pub fn fmt_bytes(n: u64) -> str {
+    if n >= 1_048_576 {
+        let whole = n / 1_048_576
+        let frac = ((n % 1_048_576) * 10) / 1_048_576
+        return "${whole}.${frac} MB"
+    }
+    if n >= 1_024 {
+        let whole = n / 1_024
+        let frac = ((n % 1_024) * 10) / 1_024
+        return "${whole}.${frac} KB"
+    }
+    "${n} B"
+}
+
+pub fn fmt_usd(micros: u64) -> str {
+    let dollars = micros / 1_000_000
+    let cents = (micros % 1_000_000) / 10_000
+    if cents < 10 {
+        "$$${dollars}.0${cents}"
+    } else {
+        "$$${dollars}.${cents}"
+    }
+}
+
+pub fn short_id(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head: view str = s[0..cut]
+    head.to_owned()
+}
+
+// Generate tailored, copy-paste-ready token discipline rules for AGENTS.md / CLAUDE.md
+// derived directly from the user's measured bleed patterns.
+pub fn generate_fix_rules(r: OverviewReport) -> Vec<str> {
+    let rules: Vec<str> = []
+
+    let has_snowball = false
+    let max_turns: u64 = 0
+    let worst_avg_ctx: u64 = 0
+    let cold_sessions: u64 = 0
+    for i in 0..r.sessions.len() {
+        let s = r.sessions[i]
+        let prompt = sat_add(sat_add(s.input_tokens, s.cache_read), s.cache_write)
+        let avg_ctx = if s.turns > 0 { prompt / s.turns } else { 0 }
+        if s.turns > max_turns { max_turns = s.turns }
+        if avg_ctx > worst_avg_ctx { worst_avg_ctx = avg_ctx }
+        if s.total_tokens >= 5_000_000 || avg_ctx >= 40_000 { has_snowball = true }
+        if s.turns >= 4 && s.input_tokens >= 30_000 && s.cache_hit_pct < 75 {
+            cold_sessions += 1
+        }
+    }
+
+    if has_snowball {
+        rules.push("- **Compact early:** Start a new session or run `/compact` once context crosses ~40K tokens or 25-30 turns (your heaviest threads hit ${max_turns} turns and ${fmt_tokens(worst_avg_ctx)} avg context/turn).")
+    }
+
+    // Highlight top bloated shell/file tools measured on this machine.
+    let shell_bloat: u64 = 0
+    let shell_name = ""
+    let read_avg: u64 = 0
+    let read_name = ""
+    for i in 0..r.tools.len() {
+        let t = r.tools[i]
+        if (t.name == "execute" || t.name == "shell" || t.name == "run_command" || t.name == "Bash") && t.total_bytes > shell_bloat {
+            shell_bloat = t.total_bytes
+            shell_name = t.name.clone()
+        }
+        if (t.name == "read" || t.name == "read_file" || t.name == "Read") && t.avg_bytes > read_avg {
+            read_avg = t.avg_bytes
+            read_name = t.name.clone()
+        }
+    }
+    if shell_bloat >= 500_000 {
+        rules.push("- **Cap command output:** Always pipe noisy `${shell_name}` commands through `head -n 80`, `tail -n 80`, or `rg` (${fmt_bytes(shell_bloat)} of raw command output was injected into your context).")
+    }
+    if read_avg >= 10_000 {
+        rules.push("- **Read slices, not whole files:** Pass explicit line ranges to `${read_name}` after grepping for symbols (your `${read_name}` calls averaged ${fmt_bytes(read_avg)} each).")
+    }
+
+    if cold_sessions > 0 {
+        rules.push("- **Protect prompt cache:** Avoid switching models mid-thread or editing system prompts mid-task; batch independent read/search calls in one turn (${cold_sessions} sessions suffered <75% cache hit).")
+    }
+
+    if r.total_reasoning > r.total_output && r.total_reasoning >= 100_000 {
+        rules.push("- **Match reasoning effort to task:** Use low/medium effort for routine edits and shell checks; reserve high/xhigh thinking for architecture and hard bugs (${fmt_tokens(r.total_reasoning)} thinking vs ${fmt_tokens(r.total_output)} output).")
+    }
+
+    if rules.is_empty() {
+        rules.push("- **Keep sessions focused:** Compact or branch once context exceeds ~40K tokens, cap verbose command outputs with `head`/`tail`, and batch parallel file reads.")
+    }
+    rules
+}
+
+pub fn render_fix_markdown(r: OverviewReport) -> str {
+    let rules = generate_fix_rules(r)
+    let out = std.bytes.Bytes.new()
+    out.push_str("## Token Discipline (generated by bleed)\n\n")
+    out.push_str("<!-- Based on ${r.total_sessions} sessions · ${fmt_tokens(r.total_tokens)} tokens · ${r.overall_cache_hit_pct}% cache hit · ${fmt_bytes(r.total_tool_bytes)} tool bloat -->\n\n")
+    for i in 0..rules.len() {
+        out.push_str("${rules[i]}\n")
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head: view str = s[0..cut]
+    "${head}..."
+}
+
+pub fn sanitize_title(raw: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_space = true
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if c >= 32 {
+            out.push_byte(c)
+            prev_space = false
+        }
+    }
+    let clean = (try out.to_str()).ok() ?? ""
+    let trimmed = clean.trim()
+    if trimmed.is_empty() { return "(untitled)" }
+    truncate_utf8(trimmed, max_bytes)
+}
