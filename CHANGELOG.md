@@ -16,7 +16,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Malformed Antigravity `PLANNER_RESPONSE` lines without token fields are skipped instead of creating phantom turns.
 
 ### Changed
-- Upgraded to Blood v0.0.25 (pinned in `package.blood`), including the `http` → `html` migration for trusted HTML responses.
+- Upgraded to Blood v0.0.28 (pinned in `package.blood`).
 
 ## [0.0.1] - 2026-12-25
 

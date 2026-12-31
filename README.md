@@ -74,7 +74,7 @@ SUMMARY
 
 ## From Source
 
-Requires the [Blood](https://github.com/anomalyco/blood) toolchain (`v0.0.25`, pinned in `package.blood`) and Clang 16+:
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain (`v0.0.28`, pinned in `package.blood`) and Clang 16+:
 
 ```sh
 git clone https://github.com/adri-cry/bleed.git
@@ -98,7 +98,7 @@ blood lint model.blood demo.blood ingest.blood cli.blood server.blood main.blood
 
 - Reads local files read-only; never contacts any remote API.
 - `bleed serve` binds to `127.0.0.1` only and has **no authentication**. Do not expose it on public networks.
-- Built with pre-alpha Blood (`v0.0.25`). Cost figures are reference list-price estimates, not billing invoices.
+- Built with pre-alpha Blood (`v0.0.28`). Cost figures are reference list-price estimates, not billing invoices.
 
 ## License
 
