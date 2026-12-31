@@ -165,6 +165,9 @@ priv struct ModelRates {
 }
 
 priv fn rates_for_model(model: str) -> ModelRates {
+    if model.ends_with("-free") || model.ends_with(":free") {
+        return ModelRates { input_c_per_m: 0, cache_read_c_per_m: 0, cache_write_c_per_m: 0, output_c_per_m: 0 }
+    }
     if model.contains("opus") {
         return ModelRates { input_c_per_m: 1500, cache_read_c_per_m: 150, cache_write_c_per_m: 1875, output_c_per_m: 7500 }
     }
@@ -291,7 +294,7 @@ pub fn build_session_leaks(s: SessionSummary) -> Vec<LeakFinding> {
             session_title: s.title.clone()
             source: s.source.clone()
             impact_tokens: s.total_tokens
-            advice: "Compact or start a fresh session every 20-30 turns once context passes 40k tokens."
+            advice: "Compact at a subtask boundary or when context nears the model window (~60-70%); start a fresh session for a new topic."
         })
     } else if s.total_tokens >= 5_000_000 {
         out.push(LeakFinding {
@@ -452,7 +455,7 @@ pub fn generate_fix_rules(r: OverviewReport) -> Vec<str> {
     }
 
     if has_snowball {
-        rules.push("- **Compact early:** Start a new session or run `/compact` once context crosses ~40K tokens or 25-30 turns (your heaviest threads hit ${max_turns} turns and ${fmt_tokens(worst_avg_ctx)} avg context/turn).")
+        rules.push("- **Compact at subtask boundaries:** Start a fresh session when the topic changes, or run `/compact` once context nears ~60-70% of the model window — not on a fixed 40K-token / 20-30-turn rule (your heaviest thread hit ${max_turns} turns and ${fmt_tokens(worst_avg_ctx)} avg context/turn). Avoid compacting mid-task when details still matter.")
     }
 
     // Highlight top bloated shell/file tools measured on this machine.
@@ -487,7 +490,7 @@ pub fn generate_fix_rules(r: OverviewReport) -> Vec<str> {
     }
 
     if rules.is_empty() {
-        rules.push("- **Keep sessions focused:** Compact or branch once context exceeds ~40K tokens, cap verbose command outputs with `head`/`tail`, and batch parallel file reads.")
+        rules.push("- **Keep sessions focused:** Compact at subtask boundaries or once context nears the model window, cap verbose command outputs with `head`/`tail`, and batch parallel file reads.")
     }
     rules
 }

@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/adri-cry/bleed/main/install.sh | sh
 Installs to `~/.local/bin` (override with `INSTALL_DIR=/somewhere`). To install a specific release:
 
 ```sh
-BLEED_VERSION=v0.1.0 curl -fsSL https://raw.githubusercontent.com/adri-cry/bleed/main/install.sh | sh
+BLEED_VERSION=v0.1.1 curl -fsSL https://raw.githubusercontent.com/adri-cry/bleed/main/install.sh | sh
 ```
 
 Or download a tarball from [Releases](https://github.com/adri-cry/bleed/releases/latest) and verify it against `SHA256SUMS`.

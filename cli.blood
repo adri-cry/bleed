@@ -214,7 +214,7 @@ pub fn render_session_detail_cli(d: SessionDetail) -> str {
 }
 
 pub fn render_version_cli() -> str {
-    "bleed 0.1.0\n"
+    "bleed 0.1.1\n"
 }
 
 pub fn render_help_cli() -> str {

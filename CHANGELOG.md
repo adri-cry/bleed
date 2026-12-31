@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-31
+
+### Changed
+- `bleed fix` and leak advice now recommend compacting at subtask boundaries or when context nears the model window (~60–70%), instead of a fixed 40K-token / 20–30-turn rule that is too early for large-window models.
+- `-free` / `:free` models are priced at zero in the equivalent-API cost estimate.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

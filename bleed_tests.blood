@@ -132,7 +132,11 @@ test "demo mode and bleed fix generator produce valid reports and rules" {
 
     let md = render_fix_markdown(rep)
     assert md.contains("Token Discipline")
-    assert md.contains("Compact early")
+    assert md.contains("Compact at subtask boundaries")
+    assert !md.contains("40K tokens or 25-30 turns")
+    assert estimate_cost_micros("deepseek-v4.1-flash-free", 1_000_000, 0, 0, 100_000, 0) == 0
+    assert estimate_cost_micros("muse-ember-1.1-free", 1_000_000, 0, 0, 100_000, 0) == 0
+    assert estimate_cost_micros("gemini-4-neon-xhigh", 1_000_000, 0, 0, 0, 0) > 0
 
     let det = load_demo_session_detail("demo_oc1")
     assert det is .Some(_)
@@ -170,7 +174,7 @@ test "http endpoints serve studio html, overview json, fix markdown, and 404 wit
 }
 
 test "version and help expose the CLI version" {
-    assert render_version_cli() == "bleed 0.1.0\n"
+    assert render_version_cli() == "bleed 0.1.1\n"
     assert render_help_cli().contains("--version")
 }
 
