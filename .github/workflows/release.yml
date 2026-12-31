@@ -18,8 +18,8 @@ jobs:
         include:
           - runner: ubuntu-latest
             asset: bleed-linux-x86_64
-          - runner: macos-15-intel
-            asset: bleed-darwin-x86_64
+          - runner: ubuntu-24.04-arm
+            asset: bleed-linux-arm64
           - runner: macos-latest
             asset: bleed-darwin-arm64
     runs-on: ${{ matrix.runner }}

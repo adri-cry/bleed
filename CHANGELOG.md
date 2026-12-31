@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [0.1.0] - 2026-12-31
 
 ### Added
-- Prebuilt release binaries for Linux x86_64 and macOS (Intel, Apple Silicon), with `SHA256SUMS`.
+- Prebuilt release binaries for Linux (x86_64, arm64) and macOS Apple Silicon, with `SHA256SUMS`.
 - One-line installer (`install.sh`) with checksum verification.
 - `bleed --version` / `-V`.
 - GitHub Actions CI (check, test, lint, build) and tag-driven release workflow.

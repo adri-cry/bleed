@@ -10,7 +10,7 @@
 
 ## Install
 
-Linux x86_64 and macOS (Intel / Apple Silicon):
+Linux (x86_64 / arm64) and macOS Apple Silicon:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/adri-cry/bleed/main/install.sh | sh

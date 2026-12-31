@@ -18,7 +18,7 @@ os="$(uname -s)"
 arch="$(uname -m)"
 case "$os:$arch" in
   Linux:x86_64 | Linux:amd64) asset="bleed-linux-x86_64.tar.gz" ;;
-  Darwin:x86_64) asset="bleed-darwin-x86_64.tar.gz" ;;
+  Linux:aarch64 | Linux:arm64) asset="bleed-linux-arm64.tar.gz" ;;
   Darwin:arm64) asset="bleed-darwin-arm64.tar.gz" ;;
   *) fail "unsupported platform: $os $arch (see https://github.com/$REPO/releases)" ;;
 esac
