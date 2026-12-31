@@ -22,6 +22,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let a = args[i]
         if a == "--help" || a == "-h" || a == "help" {
             return write_stdout(render_help_cli())
+        } else if a == "--version" || a == "-V" {
+            return write_stdout(render_version_cli())
         } else if a == "--demo" {
             paths = ScanPaths { demo: true, ..paths }
         } else if a == "--port" && i + 1 < args.len() {

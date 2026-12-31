@@ -1,6 +1,7 @@
 Package {
     name: "bleed"
     version: "0.1.0"
+    toolchain: "0.0.25"
     entry: "bleed.main"
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

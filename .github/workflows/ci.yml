@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Lint
+        run: blood lint model.blood demo.blood ingest.blood cli.blood server.blood main.blood bleed_tests.blood
+
+      - name: Build and smoke test
+        run: |
+          blood build bleed.main -o ./bleed
+          ./bleed --version
+          ./bleed scan --demo > /dev/null

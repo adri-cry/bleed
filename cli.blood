@@ -213,6 +213,10 @@ pub fn render_session_detail_cli(d: SessionDetail) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
+pub fn render_version_cli() -> str {
+    "bleed 0.1.0\n"
+}
+
 pub fn render_help_cli() -> str {
     """
     bleed: AI Agent Token & Trace Profiler (written in pure Blood)
@@ -225,6 +229,7 @@ pub fn render_help_cli() -> str {
       bleed fix                     Generate tailored token-saving rules for AGENTS.md / CLAUDE.md
       bleed json                    Emit full OverviewReport as JSON
       bleed --help                  Show this help
+      bleed --version               Show version
 
     OPTIONS:
       --demo                        Use built-in multi-agent demo dataset (no local logs needed)

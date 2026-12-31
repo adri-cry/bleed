@@ -277,11 +277,9 @@ priv fn ingest_opencode(
             if sid.is_empty() || data.is_empty() { continue }
             let dbuf = std.bytes.of_str(data)
             let cur = std.json.Cursor.new(dbuf.view_of())
-            let inp: u64 = 0
             let tok_opt = cur.opt_field("tokens") ?? .None
-            if tok_opt is .Some(tok) {
-                inp = cursor_u64_flex(tok, "input")
-            }
+            let .Some(tok) = tok_opt else { continue }
+            let inp: u64 = cursor_u64_flex(tok, "input")
             if turn_map.get_view(sid) is .Some(prev) {
                 let next_max = if inp > prev.max_turn_input { inp } else { prev.max_turn_input }
                 turn_map.insert(sid, SessionTurnAgg { turns: prev.turns + 1, max_turn_input: next_max })
@@ -459,6 +457,11 @@ pub fn parse_antigravity_transcript(
                 title = extract_user_request_title(content)
             }
         } else if kind == "PLANNER_RESPONSE" {
+            let inp_opt = cur.opt_field("input_tokens") ?? .None
+            let out_opt = cur.opt_field("output_tokens") ?? .None
+            if inp_opt is .None {
+                if out_opt is .None { continue }
+            }
             let model = cursor_str_field(cur, "model")
             if !model.is_empty() { last_model = model.clone() }
             let inp = cursor_u64_flex(cur, "input_tokens")

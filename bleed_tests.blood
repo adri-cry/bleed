@@ -86,7 +86,7 @@ test "multi-agent parsers extract sessions, cache splits, tools, and fix rules f
             claude_dir: "/mem/claude"
             codex_dir: "/mem/codex"
         }
-        let rep = scan_all(paths.clone())
+        let rep = scan_all(paths)
         assert rep.total_sessions == 3
         assert rep.antigravity_sessions == 1
         assert rep.claude_sessions == 1
@@ -101,7 +101,7 @@ test "multi-agent parsers extract sessions, cache splits, tools, and fix rules f
         assert rep.total_output == 1_450
         assert rep.total_reasoning == 600
 
-        let cl_det = load_session_detail(paths.clone(), "claude-sess")
+        let cl_det = load_session_detail(paths, "claude-sess")
         assert cl_det is .Some(_)
         if cl_det is .Some(d) {
             assert d.summary.title == "refactor auth handler"
@@ -157,8 +157,50 @@ test "http endpoints serve studio html, overview json, fix markdown, and 404 wit
             let r_demo = http.call(.Get, "/api/session/demo_oc1")
             assert r_demo.status == 200
 
+            let r_rescan = http.call(.Post, "/api/rescan")
+            assert r_rescan.status == 200
+
+            let r_unknown = http.call(.Get, "/nope")
+            assert r_unknown.status == 404
+
             let r_missing = http.call(.Get, "/api/session/does-not-exist")
             assert r_missing.status == 404
         }
+    }
+}
+
+test "version and help expose the CLI version" {
+    assert render_version_cli() == "bleed 0.1.0\n"
+    assert render_help_cli().contains("--version")
+}
+
+test "empty and malformed agent data produce an empty report without crashing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ag_logs = "/mem/bad-brain/ag-bad/.system_generated/logs"
+        std.sys.Fs.make_dir_all(ag_logs)?
+        std.sys.write_text("${ag_logs}/transcript.jsonl", "not json\n{broken\n{\"type\":\"PLANNER_RESPONSE\"}\n")?
+
+        let cl_proj = "/mem/bad-claude/-bad"
+        std.sys.Fs.make_dir_all(cl_proj)?
+        std.sys.write_text("${cl_proj}/bad.jsonl", "not json\n{\"type\":\"assistant\"}\n")?
+
+        let cx_dir = "/mem/bad-codex/2026/01/01"
+        std.sys.Fs.make_dir_all(cx_dir)?
+        std.sys.write_text("${cx_dir}/rollout-bad.jsonl", "garbage\n")?
+
+        let paths = ScanPaths {
+            opencode_db: "/mem/missing.db"
+            antigravity_dir: "/mem/bad-brain"
+            claude_dir: "/mem/bad-claude"
+            codex_dir: "/mem/bad-codex"
+        }
+        let rep = scan_all(paths)
+        assert rep.total_sessions == 0
+        assert rep.total_tokens == 0
+        assert rep.leaks.len() == 0
+        assert load_session_detail(paths, "ag-bad") is .None
+        assert render_overview_cli(rep).contains("0 sessions")
+        assert render_leaks_cli(rep).contains("No major token leaks")
+        assert render_fix_markdown(rep).contains("Token Discipline")
     }
 }

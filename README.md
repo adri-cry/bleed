@@ -1,8 +1,44 @@
 # bleed
 
+[![CI](https://github.com/adri-cry/bleed/actions/workflows/ci.yml/badge.svg)](https://github.com/adri-cry/bleed/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/adri-cry/bleed)](https://github.com/adri-cry/bleed/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Find where your AI coding agents bleed tokens. Written in pure [Blood](https://github.com/anomalyco/blood).**
 
 `bleed` is a single native binary (~6 MB) with **zero C/FFI, zero `libsqlite3`, zero Node/Electron, and zero cloud uploads**. It reads your local agent databases and JSONL transcripts directly on disk in milliseconds and shows *why* your sessions burn tokens: context snowballs, cache misses, tool output floods, reasoning overhead, and per-turn spikes.
+
+## Install
+
+Linux x86_64 and macOS (Intel / Apple Silicon):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/adri-cry/bleed/main/install.sh | sh
+```
+
+Installs to `~/.local/bin` (override with `INSTALL_DIR=/somewhere`). To install a specific release:
+
+```sh
+BLEED_VERSION=v0.1.0 curl -fsSL https://raw.githubusercontent.com/adri-cry/bleed/main/install.sh | sh
+```
+
+Or download a tarball from [Releases](https://github.com/adri-cry/bleed/releases/latest) and verify it against `SHA256SUMS`.
+
+## Quick Start
+
+```sh
+# Try immediately with built-in multi-agent demo data (no local logs required)
+bleed scan --demo
+bleed serve --demo --port 7337
+
+# Scan your real local agents
+bleed scan
+bleed leaks
+bleed inspect <session-id-prefix>
+bleed fix                 # copy-pasteable rules for AGENTS.md / CLAUDE.md
+bleed serve --port 7337   # open http://127.0.0.1:7337
+bleed --version
+```
 
 ## Supported Agents (Auto-Detected)
 
@@ -13,28 +49,6 @@
 | **OpenAI Codex CLI** | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Zero-alloc `std.json.Cursor` |
 | **Antigravity** | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` | Zero-alloc `std.json.Cursor` |
 | **Any JSONL** | Drag & drop in Bleed Studio UI | 100% client-side in browser |
-
-## Quick Start
-
-Requires the [Blood](https://github.com/anomalyco/blood) toolchain (`v0.0.25+`) and Clang 16+:
-
-```sh
-git clone https://github.com/adri-cry/bleed.git
-cd bleed
-
-blood build bleed.main -o ./bleed
-
-# Try immediately with built-in multi-agent demo data (no local logs required)
-./bleed scan --demo
-./bleed serve --demo --port 7337
-
-# Scan your real local agents
-./bleed scan
-./bleed leaks
-./bleed inspect <session-id-prefix>
-./bleed fix                 # copy-pasteable rules for AGENTS.md / CLAUDE.md
-./bleed serve --port 7337   # open http://127.0.0.1:7337
-```
 
 ## Example CLI Output
 
@@ -58,15 +72,26 @@ SUMMARY
 - **`SPIKE_TURN`**: Single-turn uncached token jumps that permanently inflate every subsequent turn.
 - **`bleed fix`**: Generates concrete, data-backed Markdown rules ready to paste into `AGENTS.md` or `CLAUDE.md`.
 
+## From Source
+
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain (`v0.0.25`, pinned in `package.blood`) and Clang 16+:
+
+```sh
+git clone https://github.com/adri-cry/bleed.git
+cd bleed
+blood build bleed.main -o ./bleed
+./bleed scan --demo
+```
+
 ## Architecture & Testing
 
 - **Zero C/FFI:** Uses Blood's pure-Blood `bsqlite`, `http`, and `std.json.Cursor` packages.
-- **Typed Effects & Property Tests:** Tested with `std.Tape` property shrinking, `std.sys.MemFs` in-memory multi-agent fixtures, and socketless `http.call` loopback tests:
+- **Typed Effects & Property Tests:** Tested with `std.Tape` property shrinking, `std.sys.MemFs` in-memory multi-agent fixtures, and socketless `http.call` loopback tests.
 
 ```sh
 blood check
 blood test
-blood lint model.blood demo.blood ingest.blood cli.blood server.blood main.blood
+blood lint model.blood demo.blood ingest.blood cli.blood server.blood main.blood bleed_tests.blood
 ```
 
 ## Security & Privacy
